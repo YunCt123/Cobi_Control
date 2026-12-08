@@ -27,8 +27,8 @@ pub fn main(init: nanoui.Init) void {
         defer if (comptime @hasDecl(app_view.State, "deinit")) state.deinit();
         _ = app.newWindow(.{
             .title = "Cobi Control",
-            .width = 480,
-            .height = 360,
+            .width = 720,
+            .height = 480,
             .content = .{ .view = .init(&state, app_view.State.view) },
         }) catch return;
         app.run() catch return;

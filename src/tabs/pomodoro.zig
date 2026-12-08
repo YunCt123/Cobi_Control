@@ -116,7 +116,9 @@ pub const Pomodoro = struct {
         if (transitioned) ringBell();
     }
 
-    pub fn view(s: *Pomodoro, c: *ui.Context) void {
+    /// Updates timer from real clock and schedules the next frame while running.
+    /// Called every frame by the root app so Pomodoro keeps ticking on other tabs.
+    pub fn update(s: *Pomodoro, c: *ui.Context) void {
         s.tick(c.time);
         if (s.running) {
             const rem = s.remaining(c.time);
@@ -124,7 +126,9 @@ pub const Pomodoro = struct {
             const next_in: f32 = @floatCast(@min(0.25, if (frac > 0.02) frac else 0.25));
             c.frameIn(next_in);
         }
+    }
 
+    pub fn view(s: *Pomodoro, c: *ui.Context) void {
         const th = c.theme;
         const accent = s.mode.accent(th);
         const rem = s.remaining(c.time);

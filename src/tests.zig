@@ -4,11 +4,12 @@ const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const app_view = @import("app.zig");
 const pomodoro = @import("tabs/pomodoro.zig");
+const shop_api = @import("data/shop_api.zig");
 
 test "Pomodoro default state shows 25:00 and 0 sessions" {
     var state: app_view.State = .{};
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 480, .height = 360 });
+    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
     defer t.deinit();
     t.settle(0.2);
 
@@ -25,7 +26,7 @@ test "Pomodoro pause preserves remaining time and resume continues" {
         .pomodoro = pomodoro.Pomodoro.initWithDurations(10, 5),
     };
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 480, .height = 360 });
+    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
     defer t.deinit();
     t.settle(0.1);
 
@@ -57,7 +58,7 @@ test "Pomodoro auto-switches mode and counts completed focus sessions" {
         .pomodoro = pomodoro.Pomodoro.initWithDurations(3, 2),
     };
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 480, .height = 360 });
+    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
     defer t.deinit();
     t.settle(0.1);
 
@@ -84,7 +85,7 @@ test "Pomodoro reset and manual mode switch" {
         .pomodoro = pomodoro.Pomodoro.initWithDurations(10, 5),
     };
     var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 480, .height = 360 });
+    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
     defer t.deinit();
     t.settle(0.1);
 
@@ -101,4 +102,193 @@ test "Pomodoro reset and manual mode switch" {
     t.settle(0.1);
     try std.testing.expectEqual(pomodoro.Mode.rest, state.pomodoro.mode);
     try std.testing.expect(t.hasText("00:05"));
+}
+
+test "Switching across 3 tabs keeps running Pomodoro state intact" {
+    var state: app_view.State = .{
+        .pomodoro = pomodoro.Pomodoro.initWithDurations(20, 5),
+    };
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    try std.testing.expect(t.hasText("Pomodoro"));
+    try std.testing.expect(t.hasText("Shop"));
+    try std.testing.expect(t.hasText("Máy nhà"));
+
+    // Start Pomodoro and let it run for 2s.
+    try t.clickText("Bắt đầu");
+    t.advance(2.0);
+    try std.testing.expect(state.pomodoro.running);
+
+    // Switch to Shop tab and wait 2s.
+    try t.clickText("Shop");
+    t.settle(0.2);
+    try std.testing.expectEqual(@as(usize, 1), state.active_tab);
+    try std.testing.expect(t.hasText("Danh sách sản phẩm"));
+    t.advance(2.0);
+
+    // Switch to Máy nhà tab and wait 2s.
+    try t.clickText("Máy nhà");
+    t.settle(0.2);
+    try std.testing.expectEqual(@as(usize, 2), state.active_tab);
+    try std.testing.expect(t.hasText("Theo dõi Máy nhà"));
+    t.advance(2.0);
+
+    // Switch back to Pomodoro: still running, ~6s+ elapsed.
+    try t.clickText("Pomodoro");
+    t.settle(0.2);
+    try std.testing.expectEqual(@as(usize, 0), state.active_tab);
+    try std.testing.expect(state.pomodoro.running);
+    const rem = state.pomodoro.remaining(t.time);
+    try std.testing.expect(rem > 12.5 and rem < 14.5);
+}
+
+test "Pomodoro completes focus session while viewing another tab" {
+    var state: app_view.State = .{
+        .pomodoro = pomodoro.Pomodoro.initWithDurations(3, 2),
+    };
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    try t.clickText("Bắt đầu");
+    try t.clickText("Shop");
+    t.advance(3.3);
+
+    // Even on Shop tab, Pomodoro should have finished focus and switched to rest.
+    try std.testing.expectEqual(@as(usize, 1), state.active_tab);
+    try std.testing.expectEqual(pomodoro.Mode.rest, state.pomodoro.mode);
+    try std.testing.expectEqual(@as(u32, 1), state.pomodoro.sessions_today);
+
+    try t.clickText("Pomodoro");
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("Đang nghỉ ngơi"));
+    try std.testing.expect(t.hasText("Phiên hoàn thành hôm nay: 1"));
+}
+
+const fixture_products_json =
+    \\{
+    \\  "data": [
+    \\    {
+    \\      "id": "p-1",
+    \\      "name": "Bánh Tart Trứng Ngàn Lớp Caramel 65g",
+    \\      "categoryId": "c-1",
+    \\      "price": 28000,
+    \\      "isActive": true,
+    \\      "category": { "id": "c-1", "name": "Các Loại Bánh Khác" }
+    \\    },
+    \\    {
+    \\      "id": "p-2",
+    \\      "name": "Bánh Mì Kem Tươi Sữa",
+    \\      "categoryId": "c-2",
+    \\      "price": 45000,
+    \\      "isActive": true,
+    \\      "category": null
+    \\    },
+    \\    {
+    \\      "id": "p-3",
+    \\      "name": "Bánh Ngừng Bán",
+    \\      "categoryId": "c-2",
+    \\      "price": 120000,
+    \\      "isActive": false,
+    \\      "category": { "id": "c-2", "name": "Bánh Mì Kem Tươi" }
+    \\    }
+    \\  ],
+    \\  "meta": { "total": 3, "page": 1, "limit": 20, "totalPages": 1 }
+    \\}
+;
+
+const fixture_categories_json =
+    \\[
+    \\  { "id": "c-1", "name": "Các Loại Bánh Khác" },
+    \\  { "id": "c-2", "name": "Bánh Mì Kem Tươi" },
+    \\  { "id": "c-3", "name": "Bánh Bông Lan Sữa" }
+    \\]
+;
+
+const fixture_branches_json =
+    \\[
+    \\  { "id": "b-1", "name": "AEON Mall Hà Đông", "isActive": true },
+    \\  { "id": "b-2", "name": "Cobi Bread Home", "isActive": true },
+    \\  { "id": "b-3", "name": "Chi nhánh tạm đóng", "isActive": false }
+    \\]
+;
+
+test "formatVnd formats prices with Vietnamese dot separators" {
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("0₫", shop_api.formatVnd(&buf, 0));
+    try std.testing.expectEqualStrings("25.000₫", shop_api.formatVnd(&buf, 25000));
+    try std.testing.expectEqualStrings("28.000₫", shop_api.formatVnd(&buf, 28000));
+    try std.testing.expectEqualStrings("1.250.000₫", shop_api.formatVnd(&buf, 1250000));
+    try std.testing.expectEqualStrings("-50.000₫", shop_api.formatVnd(&buf, -50000));
+}
+
+test "Shop API parses JSON fixtures and resolves counts and categories" {
+    var snap = try shop_api.parseSnapshot(
+        std.testing.allocator,
+        fixture_products_json,
+        fixture_categories_json,
+        fixture_branches_json,
+        142,
+    );
+    defer snap.deinit();
+
+    try std.testing.expectEqual(@as(usize, 3), snap.products.len);
+    try std.testing.expectEqual(@as(usize, 2), snap.active_product_count);
+    try std.testing.expectEqual(@as(usize, 3), snap.category_count);
+    try std.testing.expectEqual(@as(usize, 2), snap.branch_count);
+    try std.testing.expectEqual(@as(u64, 142), snap.response_ms);
+
+    try std.testing.expectEqualStrings("Bánh Tart Trứng Ngàn Lớp Caramel 65g", snap.products[0].name);
+    try std.testing.expectEqual(@as(i64, 28000), snap.products[0].price);
+    try std.testing.expectEqualStrings("Các Loại Bánh Khác", snap.products[0].category);
+
+    // Fallback lookup from categories list when product.category is null.
+    try std.testing.expectEqualStrings("Bánh Mì Kem Tươi", snap.products[1].category);
+}
+
+test "Shop tab renders fixture data, cold start waking state, and error fallback" {
+    var state = app_view.State.init(std.testing.allocator);
+    defer state.deinit();
+
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    try t.clickText("Shop");
+    t.settle(0.1);
+
+    // Cold start state shows waking message instead of error.
+    state.shop.markLoading(t.time);
+    t.frame();
+    try std.testing.expect(t.hasText("Đang đánh thức server…"));
+    try std.testing.expect(!t.hasText("Không tới được"));
+
+    // Load fixture snapshot -> displays online status, response time, counts, and formatted VND prices.
+    const snap = try shop_api.parseSnapshot(
+        std.testing.allocator,
+        fixture_products_json,
+        fixture_categories_json,
+        fixture_branches_json,
+        142,
+    );
+    state.shop.applySnapshot(snap, t.time);
+    t.settle(0.1);
+
+    try std.testing.expect(t.hasText("Đang hoạt động"));
+    try std.testing.expect(t.hasText("Phản hồi: 142 ms"));
+    try std.testing.expect(t.hasText("Bánh Tart Trứng Ngàn Lớp Caramel 65g"));
+    try std.testing.expect(t.hasText("28.000₫"));
+    try std.testing.expect(t.hasText("45.000₫"));
+
+    // Subsequent fetch error keeps previous data visible and offers retry button.
+    state.shop.applyError(shop_api.ErrorMsg.fromSlice("Mất kết nối mạng"), t.time);
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("Không tới được"));
+    try std.testing.expect(t.hasText("Thử lại"));
+    try std.testing.expect(t.hasText("Bánh Tart Trứng Ngàn Lớp Caramel 65g"));
 }
