@@ -1,0 +1,86 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const portable = b.option(bool, "portable", "Use portable text and CPU rendering") orelse false;
+    const filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this") orelse &.{};
+
+    const nanoui_pkg = @import("nanoui");
+    const os = target.result.os.tag;
+    const is_wasi = os == .wasi;
+    const nanoui_dep = b.dependency("nanoui", .{
+        .target = target,
+        .optimize = optimize,
+        .portable = if (is_wasi) true else portable,
+    });
+    const nanoui = nanoui_dep.module("nanoui");
+
+    const root_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .single_threaded = if (is_wasi) true else null,
+        .imports = &.{.{ .name = "nanoui", .module = nanoui }},
+    });
+
+    if (os == .ios) {
+        const exe = b.addExecutable(.{ .name = "cobi_control", .root_module = root_module });
+        const opts: nanoui_pkg.ios.Options = .{ .name = "Cobi Control", .id = "dev.nanoui.cobicontrol" };
+        const bundle = nanoui_pkg.ios.app(b, exe, opts);
+        b.getInstallStep().dependOn(&b.addInstallDirectory(.{
+            .source_dir = bundle,
+            .install_dir = .prefix,
+            .install_subdir = "ios/Cobi Control.app",
+        }).step);
+        const step = b.step("run", "Run Cobi Control in the booted iOS Simulator");
+        if (target.result.abi == .simulator) {
+            const run = nanoui_pkg.ios.runInSimulator(b, bundle, opts, nanoui_dep.path("."));
+            run.addPassthruArgs();
+            step.dependOn(&run.step);
+        } else {
+            step.dependOn(&b.addFail("install on a device from Xcode or with `xcrun devicectl`").step);
+        }
+        return;
+    }
+
+    if (target.result.abi.isAndroid()) {
+        const lib = nanoui_pkg.android.library(b, .{
+            .name = "cobi_control",
+            .root_module = root_module,
+            .nanoui = nanoui,
+        });
+        const opts: nanoui_pkg.android.Options = .{ .name = "Cobi Control", .id = "dev.nanoui.cobicontrol" };
+        const apk = nanoui_pkg.android.apk(b, lib, opts);
+        b.getInstallStep().dependOn(&b.addInstallFileWithDir(apk, .prefix, "android/Cobi Control.apk").step);
+        const run = nanoui_pkg.android.runOnDevice(b, apk, opts, nanoui_dep.path("."));
+        run.addPassthruArgs();
+        b.step("run", "Run Cobi Control on the Android device adb sees").dependOn(&run.step);
+        return;
+    }
+
+    const exe = b.addExecutable(.{ .name = "cobi_control", .root_module = root_module });
+    if (is_wasi) {
+        b.getInstallStep().dependOn(nanoui_pkg.web.install(b, exe, nanoui_dep.path(".")));
+        return;
+    }
+
+    // A window of its own on Windows, without a console window beside it.
+    if (os == .windows) exe.subsystem = .windows;
+    b.installArtifact(exe);
+    const run = b.addRunArtifact(exe);
+    run.addPassthruArgs();
+    b.step("run", "Run Cobi Control (opens its window)").dependOn(&run.step);
+
+    // Tests render the view offscreen with ui.Tester: no window opens.
+    const tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "nanoui", .module = nanoui }},
+        }),
+        .filters = filters,
+    });
+    b.step("test", "Run the tests").dependOn(&b.addRunArtifact(tests).step);
+}

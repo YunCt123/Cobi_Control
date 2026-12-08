@@ -1,0 +1,9 @@
+zig-out/
+.zig-cache/
+zig-pkg/
+
+
+nanoui/*
+!nanoui/.agents/
+!nanoui/.agents/**
+!nanoui/AGENTS.md
