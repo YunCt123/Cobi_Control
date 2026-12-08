@@ -65,8 +65,12 @@ pub fn build(b: *std.Build) void {
         return;
     }
 
-    // A window of its own on Windows, without a console window beside it.
-    if (os == .windows) exe.subsystem = .windows;
+    // A window of its own on Windows, without a console window beside it, with app icon & metadata.
+    if (os == .windows) {
+        exe.subsystem = .windows;
+        exe.root_module.addWin32ResourceFile(.{ .file = b.path("assets/app.rc") });
+        exe.root_module.linkSystemLibrary("crypt32", .{});
+    }
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
@@ -82,5 +86,6 @@ pub fn build(b: *std.Build) void {
         }),
         .filters = filters,
     });
+    if (os == .windows) tests.root_module.linkSystemLibrary("crypt32", .{});
     b.step("test", "Run the tests").dependOn(&b.addRunArtifact(tests).step);
 }

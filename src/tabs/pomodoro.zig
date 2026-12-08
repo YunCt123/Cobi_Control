@@ -1,8 +1,10 @@
 //! Pomodoro timer tab: 25-minute focus / 5-minute rest, real-clock based.
+//! Styled consistently with the VNG Launchpad retro-arcade theme.
 const std = @import("std");
 const builtin = @import("builtin");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
+const theme = @import("../theme.zig");
 
 extern "user32" fn MessageBeep(uType: u32) callconv(.winapi) i32;
 
@@ -20,10 +22,10 @@ pub const Mode = enum {
         };
     }
 
-    pub fn accent(m: Mode, theme: ui.Theme) ui.Color {
+    pub fn accent(m: Mode) ui.Color {
         return switch (m) {
-            .focus => if (theme.dark) ui.Color.hex(0xf97316) else ui.Color.hex(0xea580c),
-            .rest => theme.success,
+            .focus => theme.orange,
+            .rest => theme.status_ok,
         };
     }
 };
@@ -94,7 +96,6 @@ pub const Pomodoro = struct {
     }
 
     /// Advances timer state using real monotonic time (in seconds).
-    /// Handles automatic mode switching and session counting even if occluded.
     pub fn tick(s: *Pomodoro, now: f64) void {
         if (!s.running) return;
         var transitioned = false;
@@ -117,7 +118,6 @@ pub const Pomodoro = struct {
     }
 
     /// Updates timer from real clock and schedules the next frame while running.
-    /// Called every frame by the root app so Pomodoro keeps ticking on other tabs.
     pub fn update(s: *Pomodoro, c: *ui.Context) void {
         s.tick(c.time);
         if (s.running) {
@@ -129,8 +129,7 @@ pub const Pomodoro = struct {
     }
 
     pub fn view(s: *Pomodoro, c: *ui.Context) void {
-        const th = c.theme;
-        const accent = s.mode.accent(th);
+        const accent = s.mode.accent();
         const rem = s.remaining(c.time);
         const total_secs: u64 = @intFromFloat(@ceil(rem));
         const mins = total_secs / 60;
@@ -142,131 +141,106 @@ pub const Pomodoro = struct {
 
         // Mode switcher pills
         {
-            const mode_row = ui.div(c).row().p(3).rounded(10).bg(th.track).gap(4);
+            const mode_row = ui.div(c).row().p(4).rounded(10).bg(theme.surface_dark).border(theme.border_dark).gap(6);
             defer mode_row.end();
             drawModePill(s, c, .focus, accent);
             drawModePill(s, c, .rest, accent);
         }
 
-        // Main timer card
+        // Main timer neo-brutalist card with hard offset shadow
         {
-            const panel = ui.div(c)
-                .column()
-                .w(340)
-                .px(28)
-                .py(24)
-                .rounded(16)
-                .bg(th.surface)
-                .border(th.border)
-                .shadowMd()
-                .itemsCenter()
-                .gap(14);
-            defer panel.end();
+            const card = theme.openHardCard(c, .{
+                .width = .{ .px = 380 },
+                .bg = theme.surface_dark,
+                .border = if (s.running) theme.white else theme.border_dark,
+                .border_width = 2,
+                .shadow_color = if (s.running) accent else theme.black,
+                .shadow_offset = 6,
+                .radius = 14,
+                .pad_x = 28,
+                .pad_y = 22,
+                .gap = 14,
+            });
+            defer card.end();
 
-            // Status badge
+            const center_col = ui.div(c).column().wFull().itemsCenter().gap(14);
+            defer center_col.end();
+
+            // Status chip
             const status_text = if (s.running)
                 (if (s.mode == .focus) "Đang tập trung" else "Đang nghỉ ngơi")
             else if (s.isAtStart())
                 s.mode.label()
             else
                 "Đang tạm dừng";
-            ui.badge(c, status_text, accent);
+            theme.chip(c, status_text, accent, theme.black, theme.black);
 
-            // Large MM:SS readout
+            // Large extra-bold MM:SS readout
             ui.textf(c, .{
                 .size = 64,
-                .weight = .bold,
+                .weight = .black,
                 .mono = true,
-                .color = th.text,
+                .color = theme.white,
             }, "{d:0>2}:{d:0>2}", .{ mins, secs });
 
-            // Progress bar tinted by current mode accent
-            {
-                const bar_w: f32 = 260;
-                const track = ui.div(c).row().w(bar_w).h(8).rounded(4).bg(th.track);
-                defer track.end();
-                const fill_w = bar_w * prog;
-                if (fill_w >= 1.0) {
-                    const fill = ui.div(c).w(fill_w).hFull().rounded(4).bg(accent);
-                    defer fill.end();
-                }
-            }
+            // XP segmented progress bar
+            theme.xpBar(c, prog, 14, accent, c.print("{d:.0}%", .{prog * 100.0}));
 
             // Control buttons
             {
-                const controls = ui.div(c).row().gap(10).pt(4);
+                const controls = ui.div(c).row().gap(12).pt(4);
                 defer controls.end();
 
                 if (s.running) {
-                    if (ui.button(c, "Tạm dừng", .{ .variant = .secondary, .size = 15 }).clicked) {
+                    if (theme.arcadeButton(c, "Tạm dừng", .secondary, false)) {
                         s.pause(c.time);
                     }
                 } else {
-                    if (accentButton(c, "Bắt đầu", accent, 15)) {
+                    if (theme.arcadeButton(c, "Bắt đầu", .primary, false)) {
                         s.start(c.time);
                     }
                 }
 
-                if (ui.button(c, "Đặt lại", .{
-                    .variant = .ghost,
-                    .size = 15,
-                    .disabled = s.isAtStart(),
-                }).clicked) {
+                if (theme.arcadeButton(c, "Đặt lại", .secondary, s.isAtStart())) {
                     s.reset();
                 }
             }
         }
 
         // Completed sessions counter
-        {
-            const footer = ui.div(c).row().itemsCenter().gap(8);
-            defer footer.end();
-            ui.textf(c, .{
-                .size = 13,
-                .weight = .medium,
-                .color = th.muted,
-            }, "Phiên hoàn thành hôm nay: {d}", .{s.sessions_today});
-        }
+        ui.textf(c, .{
+            .size = 12.5,
+            .weight = .bold,
+            .mono = true,
+            .color = theme.muted,
+        }, "Phiên hoàn thành hôm nay: {d}", .{s.sessions_today});
     }
 };
 
 fn drawModePill(s: *Pomodoro, c: *ui.Context, mode: Mode, accent: ui.Color) void {
     const active = s.mode == mode;
-    const th = c.theme;
-    const bg = if (active) th.surface else th.track.alpha(0);
-    const pill = ui.div(c).px(16).py(6).rounded(8).bg(bg).control();
+    const pill = ui.div(c)
+        .px(16)
+        .py(6)
+        .rounded(7)
+        .bg(if (active) accent else theme.bg_dark)
+        .border(if (active) theme.black else theme.border_dark)
+        .borderW(1.5)
+        .control();
     defer pill.end();
     if (pill.clicked()) {
         s.switchMode(mode);
         c.changed = true;
     }
     ui.text(c, mode.label(), .{
-        .size = 13,
-        .weight = if (active) .semibold else .regular,
-        .color = if (active) accent else th.muted,
+        .size = 12.5,
+        .weight = .extrabold,
+        .mono = true,
+        .color = if (active) theme.black else theme.muted,
     });
-}
-
-fn accentButton(c: *ui.Context, title: []const u8, bg: ui.Color, size: f32) bool {
-    const th = c.theme;
-    const btn = ui.div(c)
-        .row()
-        .px(size * 1.1)
-        .py(size * 0.5)
-        .rounded(8)
-        .bg(bg)
-        .center()
-        .control();
-    defer btn.end();
-    ui.text(c, title, .{ .size = size, .weight = .medium, .color = th.accent_text });
-    if (btn.clicked()) {
-        c.changed = true;
-        return true;
-    }
-    return false;
 }
 
 fn ringBell() void {
     if (comptime builtin.is_test or builtin.os.tag != .windows) return;
-    _ = MessageBeep(0x00000040); // MB_ICONASTERISK
+    _ = MessageBeep(0x00000040);
 }

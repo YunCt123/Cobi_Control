@@ -2,10 +2,6 @@ zig-out/
 .zig-cache/
 zig-pkg/
 
-*.cmd
-PROMPT.md
-PROMPT.b64
-
 nanoui/*
 !nanoui/.agents/
 !nanoui/.agents/**

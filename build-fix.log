@@ -1,0 +1,4 @@
+BUILD_EXIT=0 
+{"ok":true,"result":{"command":"test","project":"cobi_control","root":"D:\\Code\\Cobi_Bread\\Cobi_Control","target":"native"},"next":[]}
+TEST_EXIT=0 
+ALLDONE 

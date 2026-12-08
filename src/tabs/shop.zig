@@ -1,9 +1,11 @@
-//! Shop tab: displays Cobi Bread backend status, summary counts, and scrollable product list.
+//! Shop tab: VNG Launchpad styled Admin Dashboard mirror + Peach-Cream product catalog.
 //! View is a pure function of state — never performs network I/O directly.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
+const theme = @import("../theme.zig");
 const shop_api = @import("../data/shop_api.zig");
+const shop_admin = @import("shop_admin.zig");
 
 pub const Status = enum {
     idle,
@@ -19,12 +21,21 @@ pub const Shop = struct {
     has_ever_succeeded: bool = false,
     has_started_initial_fetch: bool = false,
     manual_refresh_requested: bool = false,
+    logout_requested: bool = false,
+    login_submitted: bool = false,
+    selected_days: u16 = 30,
     last_fetch_time: f64 = 0,
     loading_started_at: f64 = 0,
+
+    // Admin login form buffers (only shown once until saved via Windows DPAPI)
+    email_buf: ui.TextBuffer = .{},
+    password_buf: ui.TextBuffer = .{},
 
     pub fn deinit(s: *Shop) void {
         if (s.snapshot) |*snap| snap.deinit();
         s.snapshot = null;
+        s.email_buf.deinit();
+        s.password_buf.deinit();
     }
 
     pub fn requestRefresh(s: *Shop) void {
@@ -35,6 +46,25 @@ pub const Shop = struct {
         if (!s.manual_refresh_requested) return false;
         s.manual_refresh_requested = false;
         return true;
+    }
+
+    pub fn consumeLogoutRequest(s: *Shop) bool {
+        if (!s.logout_requested) return false;
+        s.logout_requested = false;
+        return true;
+    }
+
+    pub fn consumeLoginSubmit(s: *Shop) ?shop_api.LoginSubmit {
+        if (!s.login_submitted) return null;
+        s.login_submitted = false;
+        const email = std.mem.trim(u8, s.email_buf.text(), " \t\r\n");
+        const pass = s.password_buf.text();
+        if (email.len == 0 or pass.len == 0) return null;
+        return .{ .email = email, .password = pass };
+    }
+
+    pub fn clearPasswordInput(s: *Shop) void {
+        s.password_buf.clear();
     }
 
     pub fn markLoading(s: *Shop, now: f64) void {
@@ -50,186 +80,297 @@ pub const Shop = struct {
         s.has_ever_succeeded = true;
         s.error_msg = .{};
         s.last_fetch_time = now;
+        if (s.snapshot.?.auth_state == .authenticated) {
+            s.password_buf.clear();
+        }
     }
 
-    /// On error, preserve any previously loaded snapshot and show a gentle error status.
+    /// On API error, preserve previously loaded data and display last updated HH:MM.
     pub fn applyError(s: *Shop, err: shop_api.ErrorMsg, now: f64) void {
         s.status = .offline;
         s.error_msg = err;
         s.last_fetch_time = now;
     }
 
-    pub fn view(s: *Shop, c: *ui.Context) void {
-        const th = c.theme;
-        const root = ui.div(c).column().sizeFull().p(20).gap(14);
-        defer root.end();
-
-        // 1. Backend status bar + manual refresh button
-        drawStatusBar(s, c);
-
-        // 2. Summary metric cards (active products, categories, branches)
-        {
-            const stats_row = ui.div(c).row().wFull().gap(12);
-            defer stats_row.end();
-
-            const prod_n: ?usize = if (s.snapshot) |snap| snap.active_product_count else null;
-            const cat_n: ?usize = if (s.snapshot) |snap| snap.category_count else null;
-            const branch_n: ?usize = if (s.snapshot) |snap| snap.branch_count else null;
-
-            drawStatCard(c, "Sản phẩm đang bán", prod_n, if (th.dark) ui.Color.hex(0xf97316) else ui.Color.hex(0xea580c));
-            drawStatCard(c, "Danh mục", cat_n, th.accent);
-            drawStatCard(c, "Chi nhánh", branch_n, th.success);
+    pub fn clearAdminSession(s: *Shop) void {
+        if (s.snapshot) |*snap| {
+            snap.admin = null;
+            snap.auth_state = .logged_out;
         }
+        s.email_buf.clear();
+        s.password_buf.clear();
+    }
 
-        // 3. Product list panel
-        {
-            const panel = ui.div(c)
-                .column()
-                .wFull()
-                .grow()
-                .rounded(12)
-                .bg(th.surface)
-                .border(th.border);
-            defer panel.end();
+    pub fn view(s: *Shop, c: *ui.Context) void {
+        ui.scroll(c, .{ .width = .fill, .grow = 1 });
+        defer ui.end(c);
 
-            // Panel header
-            {
-                const hdr = ui.div(c).row().wFull().px(16).py(10).itemsCenter().justifyBetween();
-                defer hdr.end();
-                ui.text(c, "Danh sách sản phẩm", .{ .size = 14, .weight = .semibold, .color = th.text });
-                if (s.snapshot) |snap| {
-                    ui.textf(c, .{ .size = 12, .color = th.muted }, "{d} sản phẩm", .{snap.products.len});
-                }
-            }
-            ui.divider(c);
+        const content = ui.div(c).column().wFull().p(12).gap(10);
+        defer content.end();
 
-            // Body: waking state / empty error state / scrollable product list
-            if (s.snapshot) |snap| {
-                if (snap.products.len == 0) {
-                    const empty = ui.div(c).column().sizeFull().center().p(20);
-                    defer empty.end();
-                    ui.text(c, "Chưa có sản phẩm nào.", .{ .size = 14, .color = th.muted });
-                } else {
-                    ui.scroll(c, .{ .width = .fill, .grow = 1 });
-                    defer ui.end(c);
+        // 1. Hero backend status card
+        drawBackendHero(s, c);
 
-                    for (snap.products, 0..) |prod, idx| {
-                        ui.key(c, prod.id);
-                        drawProductRow(c, prod, idx > 0);
-                    }
-                }
-            } else if (s.status == .loading) {
-                const waking = ui.div(c).column().sizeFull().center().p(24).gap(8);
-                defer waking.end();
-                const elapsed: u64 = @intFromFloat(@max(0.0, c.time - s.loading_started_at));
-                ui.text(c, "Đang đánh thức server…", .{ .size = 16, .weight = .semibold, .color = th.text });
-                ui.textf(c, .{ .size = 13, .color = th.muted }, "Server miễn phí có thể cần ~60 giây để khởi động lần đầu ({d}s).", .{elapsed});
-            } else if (s.status == .offline) {
-                const err_box = ui.div(c).column().sizeFull().center().p(24).gap(10);
-                defer err_box.end();
-                ui.text(c, "Không thể kết nối tới cửa hàng Cobi Bread.", .{ .size = 15, .weight = .semibold, .color = th.danger });
-                if (s.error_msg.len > 0) {
-                    ui.text(c, s.error_msg.slice(), .{ .size = 13, .color = th.muted });
-                }
-                if (ui.button(c, "Thử lại", .{ .variant = .primary, .size = 13 }).clicked) {
-                    s.requestRefresh();
-                    c.changed = true;
+        // 2. Top 4 public stat cards (SẢN PHẨM, DANH MỤC, CHI NHÁNH, PHẢN HỒI)
+        drawPublicStatsRow(s, c);
+
+        // 3. Admin Dashboard (7 blocks) OR Admin Login card
+        if (s.snapshot) |*snap| {
+            if (snap.admin) |*admin| {
+                switch (shop_admin.view(admin, s.selected_days, c)) {
+                    .none => {},
+                    .set_days_7 => {
+                        s.selected_days = 7;
+                        s.requestRefresh();
+                    },
+                    .set_days_30 => {
+                        s.selected_days = 30;
+                        s.requestRefresh();
+                    },
+                    .logout => {
+                        s.logout_requested = true;
+                    },
                 }
             } else {
-                const idle = ui.div(c).column().sizeFull().center().p(20);
-                defer idle.end();
-                ui.text(c, "Nhấn \"Làm mới\" để tải dữ liệu cửa hàng.", .{ .size = 14, .color = th.muted });
+                drawAdminLoginCard(s, snap.auth_state, c);
             }
+        } else {
+            drawAdminLoginCard(s, .logged_out, c);
         }
+
+        // 4. Peach-cream product catalog ("đổi màn chơi" light rhythm on dark screen)
+        drawCreamProductCatalog(s, c);
     }
 };
 
-fn drawStatusBar(s: *Shop, c: *ui.Context) void {
-    const th = c.theme;
-    const row = ui.div(c).row().wFull().itemsCenter().justifyBetween().gap(12);
-    defer row.end();
+fn drawBackendHero(s: *Shop, c: *ui.Context) void {
+    const is_err = (s.status == .offline);
+    const card = theme.openHardCard(c, .{
+        .bg = theme.surface_dark,
+        .border = if (is_err) theme.status_err else theme.orange,
+        .border_width = 2,
+        .shadow_color = if (is_err) theme.status_err else theme.black,
+        .shadow_offset = 5,
+        .pad_x = 14,
+        .pad_y = 8,
+        .gap = 4,
+    });
+    defer card.end();
+
+    const top = ui.div(c).row().wFull().itemsCenter().justifyBetween().gap(12);
+    defer top.end();
 
     {
-        const left = ui.div(c).row().itemsCenter().gap(10);
+        const left = ui.div(c).column().grow().gap(4);
         defer left.end();
+
+        theme.pixelLabel(c, "TRẠNG THÁI BACKEND", theme.orange);
+
+        const line = ui.div(c).row().itemsCenter().gap(10);
+        defer line.end();
 
         switch (s.status) {
             .online => {
-                ui.badge(c, "Đang hoạt động", th.success);
+                theme.statusDot(c, theme.status_ok, 10);
+                theme.displayText(c, "Đang hoạt động", 16, theme.white);
                 if (s.snapshot) |snap| {
-                    ui.textf(c, .{ .size = 12, .color = th.muted }, "Phản hồi: {d} ms", .{snap.response_ms});
+                    ui.textf(c, .{ .size = 14, .weight = .black, .mono = true, .color = theme.orange }, "{d} ms", .{snap.response_ms});
                 }
             },
             .loading => {
                 if (!s.has_ever_succeeded) {
-                    ui.badge(c, "Đang đánh thức server…", if (th.dark) ui.Color.hex(0xf59e0b) else ui.Color.hex(0xd97706));
+                    theme.statusDot(c, theme.orange, 10);
+                    theme.displayText(c, "Đang đánh thức server…", 15, theme.white);
                 } else {
-                    ui.badge(c, "Đang hoạt động", th.success);
-                    ui.text(c, "Đang làm mới…", .{ .size = 12, .color = th.muted });
+                    theme.statusDot(c, theme.status_ok, 10);
+                    theme.displayText(c, "Đang hoạt động", 16, theme.white);
+                    ui.text(c, "Đang làm mới…", .{ .size = 12, .mono = true, .color = theme.orange });
                 }
             },
             .offline => {
-                ui.badge(c, "Không tới được", th.danger);
-                if (s.error_msg.len > 0) {
-                    ui.text(c, s.error_msg.slice(), .{ .size = 12, .color = th.muted });
+                theme.statusDot(c, theme.status_err, 10);
+                theme.displayText(c, "Không tới được", 16, theme.white);
+                if (s.snapshot) |snap| {
+                    ui.textf(c, .{ .size = 11.5, .mono = true, .color = theme.muted }, "Cập nhật lần cuối {s}", .{snap.updatedText()});
                 }
             },
             .idle => {
-                ui.badge(c, "Chờ tải dữ liệu", th.muted);
+                theme.statusDot(c, theme.status_off, 10);
+                theme.displayText(c, "Chờ kết nối", 15, theme.muted);
             },
+        }
+
+        if (s.status == .offline and s.error_msg.len > 0) {
+            ui.text(c, s.error_msg.slice(), .{ .size = 12, .color = theme.muted });
         }
     }
 
-    const btn_label = if (s.status == .offline and s.snapshot != null) "Thử lại" else "Làm mới";
-    if (ui.button(c, btn_label, .{
-        .variant = .secondary,
-        .size = 13,
-        .disabled = s.status == .loading,
-    }).clicked) {
+    const btn_txt = if (s.status == .offline) "Thử lại" else "Làm mới";
+    if (theme.arcadeButton(c, btn_txt, .primary, s.status == .loading)) {
         s.requestRefresh();
+    }
+
+    // Animated XP bar during Render cold start (~60s)
+    if (s.status == .loading and !s.has_ever_succeeded) {
+        const elapsed: f32 = @floatCast(@max(0.0, c.time - s.loading_started_at));
+        const ratio = @min(0.92, elapsed / 60.0);
+        var sec_buf: [16]u8 = undefined;
+        const sec_txt = std.fmt.bufPrint(&sec_buf, "{d}s", .{@as(u64, @intFromFloat(elapsed))}) catch "0s";
+        theme.xpBar(c, ratio, 12, theme.orange, sec_txt);
+    }
+}
+
+fn drawPublicStatsRow(s: *Shop, c: *ui.Context) void {
+    // Slim one-line counts strip (was 4 tall cards duplicating the hero's
+    // latency) — the dashboard KPIs below carry the detail now.
+    if (s.snapshot) |snap| {
+        const row = ui.div(c).row().wFull().itemsCenter().gap(8);
+        defer row.end();
+        ui.textf(c, .{ .size = 11.5, .mono = true, .weight = .bold, .color = theme.muted }, "{d} SẢN PHẨM · {d} DANH MỤC · {d} CHI NHÁNH · CẬP NHẬT {s}", .{
+            snap.active_product_count,
+            snap.category_count,
+            snap.branch_count,
+            snap.updatedText(),
+        });
+    }
+}
+
+fn drawAdminLoginCard(s: *Shop, auth_state: shop_api.AuthState, c: *ui.Context) void {
+    const card = theme.openHardCard(c, .{
+        .bg = theme.surface_dark,
+        .border = theme.border_dark,
+        .border_width = 1.5,
+        .shadow_color = theme.black,
+        .shadow_offset = 4,
+        .pad_x = 16,
+        .pad_y = 14,
+        .gap = 10,
+    });
+    defer card.end();
+
+    {
+        const hdr = ui.div(c).row().wFull().itemsCenter().justifyBetween();
+        defer hdr.end();
+        theme.pixelLabel(c, "CẦN ĐĂNG NHẬP ADMIN", theme.orange);
+        ui.text(c, "Lưu mã hóa Windows DPAPI · chỉ đăng nhập 1 lần", .{ .size = 11, .color = theme.muted });
+    }
+
+    if (auth_state == .invalid_credentials) {
+        ui.text(c, "Email hoặc mật khẩu admin không đúng (hoặc đã thay đổi). Vui lòng nhập lại.", .{
+            .size = 12,
+            .weight = .bold,
+            .color = theme.status_err,
+        });
+    } else {
+        ui.text(c, "Đăng nhập tài khoản admin Cobi Bread để xem doanh thu, biểu đồ, tồn kho và đơn hàng mới nhất.", .{
+            .size = 12,
+            .color = theme.muted,
+            .wrap = true,
+        });
+    }
+
+    const form = ui.div(c).row().wFull().itemsCenter().gap(10);
+    defer form.end();
+
+    const email_res = ui.textField(c, &s.email_buf, .{
+        .placeholder = "Email admin...",
+        .width = .{ .px = 230 },
+        .size = 13,
+    });
+    const pass_res = ui.textField(c, &s.password_buf, .{
+        .placeholder = "Mật khẩu...",
+        .password = true,
+        .width = .{ .px = 190 },
+        .size = 13,
+    });
+
+    const can_submit = s.status != .loading and s.email_buf.text().len > 0 and s.password_buf.text().len > 0;
+    if (theme.arcadeButton(c, "Đăng nhập", .primary, !can_submit) or ((email_res.submitted or pass_res.submitted) and can_submit)) {
+        s.login_submitted = true;
         c.changed = true;
     }
 }
 
-fn drawStatCard(c: *ui.Context, title: []const u8, count: ?usize, accent: ui.Color) void {
-    const th = c.theme;
-    const card = ui.div(c)
-        .column()
-        .grow()
-        .px(16)
-        .py(12)
-        .rounded(12)
-        .bg(th.surface)
-        .border(th.border)
-        .gap(4);
-    defer card.end();
+fn drawCreamProductCatalog(s: *Shop, c: *ui.Context) void {
+    const outer = theme.openHardCard(c, .{
+        .bg = theme.cream,
+        .border = theme.ink_dark,
+        .border_width = 2,
+        .shadow_color = theme.black,
+        .shadow_offset = 5,
+        .radius = 12,
+        .pad_x = 12,
+        .pad_y = 12,
+        .gap = 8,
+    });
+    defer outer.end();
 
-    ui.text(c, title, .{ .size = 12, .weight = .medium, .color = th.muted });
-    if (count) |n| {
-        ui.textf(c, .{ .size = 26, .weight = .bold, .color = accent }, "{d}", .{n});
+    {
+        const hdr = ui.div(c).row().wFull().itemsCenter().justifyBetween();
+        defer hdr.end();
+        theme.pixelLabel(c, "DANH SÁCH SẢN PHẨM", theme.ink_dark);
+        if (s.snapshot) |snap| {
+            theme.chip(c, c.print("{d} MÓN", .{snap.products.len}), theme.white, theme.ink_dark, theme.ink_dark);
+        }
+    }
+
+    if (s.snapshot) |snap| {
+        if (snap.products.len == 0) {
+            ui.text(c, "Chưa có sản phẩm nào.", .{ .size = 13, .color = theme.muted_on_cream });
+            return;
+        }
+        // Two products per row — the single-column list doubled the
+        // scroll length of the whole tab.
+        var i: usize = 0;
+        while (i < snap.products.len) : (i += 2) {
+            const row = ui.div(c).row().wFull().gap(8);
+            defer row.end();
+            ui.key(c, snap.products[i].id);
+            drawCreamProductItem(c, snap.products[i]);
+            if (i + 1 < snap.products.len) {
+                ui.key(c, snap.products[i + 1].id);
+                drawCreamProductItem(c, snap.products[i + 1]);
+            } else {
+                _ = c.leaf(.{ .grow = 1.0 }, .none, null);
+            }
+        }
     } else {
-        ui.text(c, "—", .{ .size = 26, .weight = .bold, .color = th.muted });
+        ui.text(c, "Đang chờ tải danh sách bánh từ cửa hàng…", .{ .size = 13, .color = theme.muted_on_cream });
     }
 }
 
-fn drawProductRow(c: *ui.Context, prod: shop_api.Product, show_top_border: bool) void {
-    const th = c.theme;
-    const wrapper = ui.div(c).column().wFull();
-    defer wrapper.end();
+fn drawCreamProductItem(c: *ui.Context, prod: shop_api.Product) void {
+    const item_card = theme.openHardCard(c, .{
+        .grow = 1,
+        .bg = theme.white,
+        .border = theme.ink_dark,
+        .border_width = 2,
+        .shadow_color = theme.ink_dark,
+        .shadow_offset = 3,
+        .radius = 10,
+        .pad_x = 12,
+        .pad_y = 7,
+        .gap = 0,
+    });
+    defer item_card.end();
 
-    if (show_top_border) ui.divider(c);
-
-    const row = ui.div(c).row().wFull().px(16).py(10).itemsCenter().justifyBetween().gap(12);
+    const row = ui.div(c).row().wFull().itemsCenter().justifyBetween().gap(10);
     defer row.end();
 
     {
-        const left = ui.div(c).column().grow().gap(2);
+        const left = ui.div(c).column().grow().gap(5);
         defer left.end();
-        ui.text(c, prod.name, .{ .size = 13.5, .weight = .semibold, .color = th.text });
-        ui.text(c, prod.category, .{ .size = 12, .color = th.muted });
+        ui.text(c, prod.name, .{ .size = 13.5, .weight = .extrabold, .color = theme.ink_dark });
+        const chip_row = ui.div(c).row();
+        theme.chip(c, prod.category, theme.cream, theme.ink_dark, theme.ink_dark);
+        chip_row.end();
     }
 
     var price_buf: [32]u8 = undefined;
-    const price_str = shop_api.formatVnd(&price_buf, prod.price);
-    ui.text(c, price_str, .{ .size = 14, .weight = .bold, .mono = true, .color = th.text });
+    ui.text(c, shop_api.formatVnd(&price_buf, prod.price), .{
+        .size = 15,
+        .weight = .black,
+        .mono = true,
+        .color = theme.orange,
+    });
 }

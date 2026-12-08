@@ -1,8 +1,30 @@
-//! Cobi Bread online store data layer: HTTP fetching, JSON parsing, VND formatting.
-//! Pure data module — no UI dependencies.
+//! Cobi Bread online store HTTP fetcher with cold-start handling and silent JWT auto-relogin.
+//! Pure data module — no UI dependencies. Re-exports types & parsers from shop_parse.zig.
 const std = @import("std");
 const builtin = @import("builtin");
 const http = @import("nanoui").http;
+const auth_store = @import("auth_store.zig");
+const parse = @import("shop_parse.zig");
+
+pub const AuthState = parse.AuthState;
+pub const Product = parse.Product;
+pub const Kpis = parse.Kpis;
+pub const DailyRevenue = parse.DailyRevenue;
+pub const TopProduct = parse.TopProduct;
+pub const BranchRev = parse.BranchRev;
+pub const CategoryRev = parse.CategoryRev;
+pub const RecentOrder = parse.RecentOrder;
+pub const AdminOverview = parse.AdminOverview;
+pub const ShopSnapshot = parse.ShopSnapshot;
+pub const ErrorMsg = parse.ErrorMsg;
+
+pub const formatVnd = parse.formatVnd;
+pub const formatGrowth = parse.formatGrowth;
+pub const localHhMm = parse.localHhMm;
+pub const extractTimeHhMm = parse.extractTimeHhMm;
+pub const parseSnapshot = parse.parseSnapshot;
+pub const parseAdminOverview = parse.parseAdminOverview;
+pub const parseRecentOrders = parse.parseRecentOrders;
 
 extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) i32;
 extern "kernel32" fn QueryPerformanceFrequency(freq: *i64) callconv(.winapi) i32;
@@ -11,49 +33,11 @@ pub const base_url = "https://cobi-bread-be.onrender.com";
 pub const products_url = base_url ++ "/products";
 pub const categories_url = base_url ++ "/categories";
 pub const branches_url = base_url ++ "/branches";
+pub const orders_url = base_url ++ "/orders?limit=5";
 
 pub const cold_start_timeout_s: f64 = 90.0;
 pub const normal_timeout_s: f64 = 15.0;
-pub const refresh_interval_s: f64 = 30.0;
-
-pub const Product = struct {
-    id: []const u8,
-    name: []const u8,
-    price: i64,
-    category: []const u8,
-    is_active: bool,
-};
-
-pub const ShopSnapshot = struct {
-    arena: std.heap.ArenaAllocator,
-    products: []Product = &.{},
-    active_product_count: usize = 0,
-    category_count: usize = 0,
-    branch_count: usize = 0,
-    response_ms: u64 = 0,
-
-    pub fn deinit(s: *ShopSnapshot) void {
-        s.arena.deinit();
-        s.products = &.{};
-    }
-};
-
-pub const ErrorMsg = struct {
-    buf: [160]u8 = undefined,
-    len: usize = 0,
-
-    pub fn fromSlice(msg: []const u8) ErrorMsg {
-        var out: ErrorMsg = .{};
-        const n = @min(msg.len, out.buf.len);
-        @memcpy(out.buf[0..n], msg[0..n]);
-        out.len = n;
-        return out;
-    }
-
-    pub fn slice(e: *const ErrorMsg) []const u8 {
-        return e.buf[0..e.len];
-    }
-};
+pub const refresh_interval_s: f64 = 60.0;
 
 pub const FetchResult = union(enum) {
     ok: ShopSnapshot,
@@ -67,163 +51,10 @@ pub const FetchResult = union(enum) {
     }
 };
 
-/// Formats an integer VND amount with dot thousand separators and ₫ suffix.
-/// Example: 25000 -> "25.000₫", 1250000 -> "1.250.000₫".
-pub fn formatVnd(buf: []u8, amount: i64) []const u8 {
-    var digits_buf: [32]u8 = undefined;
-    const neg = amount < 0;
-    const abs_val: u64 = @abs(amount);
-    const digits = std.fmt.bufPrint(&digits_buf, "{d}", .{abs_val}) catch return "0₫";
-
-    var out_idx: usize = 0;
-    if (neg and out_idx < buf.len) {
-        buf[out_idx] = '-';
-        out_idx += 1;
-    }
-
-    for (digits, 0..) |ch, i| {
-        const remaining = digits.len - i;
-        if (i > 0 and remaining % 3 == 0) {
-            if (out_idx < buf.len) {
-                buf[out_idx] = '.';
-                out_idx += 1;
-            }
-        }
-        if (out_idx < buf.len) {
-            buf[out_idx] = ch;
-            out_idx += 1;
-        }
-    }
-
-    const suffix = "₫";
-    if (out_idx + suffix.len <= buf.len) {
-        @memcpy(buf[out_idx .. out_idx + suffix.len], suffix);
-        out_idx += suffix.len;
-    }
-    return buf[0..out_idx];
-}
-
-/// Parses products, categories, and branches JSON payloads into an owned ShopSnapshot.
-pub fn parseSnapshot(
-    gpa: std.mem.Allocator,
-    products_json: []const u8,
-    categories_json: []const u8,
-    branches_json: []const u8,
-    response_ms: u64,
-) !ShopSnapshot {
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    errdefer arena.deinit();
-    const alloc = arena.allocator();
-
-    var scratch_arena: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch_arena.deinit();
-    const scratch = scratch_arena.allocator();
-
-    // 1. Parse categories -> map id -> name
-    const cat_root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, categories_json, .{});
-    const cat_items = extractArray(cat_root) orelse return error.InvalidCategoriesJson;
-
-    var cat_map: std.StringHashMapUnmanaged([]const u8) = .empty;
-    for (cat_items) |item| {
-        if (item != .object) continue;
-        const id = getString(item.object, "id") orelse continue;
-        const name = getString(item.object, "name") orelse getString(item.object, "displayName") orelse "Khác";
-        try cat_map.put(scratch, id, name);
-    }
-
-    // 2. Parse branches -> count branches
-    const branch_root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, branches_json, .{});
-    const branch_items = extractArray(branch_root) orelse return error.InvalidBranchesJson;
-    var branch_count: usize = 0;
-    for (branch_items) |item| {
-        if (item != .object) continue;
-        if (getBool(item.object, "isActive") orelse true) {
-            branch_count += 1;
-        }
-    }
-
-    // 3. Parse products
-    const prod_root = try std.json.parseFromSliceLeaky(std.json.Value, scratch, products_json, .{});
-    const prod_items = extractArray(prod_root) orelse return error.InvalidProductsJson;
-
-    var products: std.ArrayList(Product) = .empty;
-    var active_count: usize = 0;
-    for (prod_items, 0..) |item, idx| {
-        if (item != .object) continue;
-        const obj = item.object;
-        const is_active = getBool(obj, "isActive") orelse true;
-        if (is_active) active_count += 1;
-
-        const raw_id = getString(obj, "id") orelse getString(obj, "sku");
-        const id = if (raw_id) |s| try alloc.dupe(u8, s) else try std.fmt.allocPrint(alloc, "p-{d}", .{idx});
-        const name = try alloc.dupe(u8, getString(obj, "name") orelse getString(obj, "displayName") orelse "Sản phẩm");
-        const price = getInt(obj, "price") orelse 0;
-
-        var cat_name: []const u8 = "Khác";
-        if (obj.get("category")) |cat_val| {
-            if (cat_val == .object) {
-                if (getString(cat_val.object, "name") orelse getString(cat_val.object, "displayName")) |cn| {
-                    cat_name = cn;
-                }
-            }
-        }
-        if (std.mem.eql(u8, cat_name, "Khác")) {
-            if (getString(obj, "categoryId")) |cid| {
-                if (cat_map.get(cid)) |cn| cat_name = cn;
-            }
-        }
-
-        try products.append(alloc, .{
-            .id = id,
-            .name = name,
-            .price = price,
-            .category = try alloc.dupe(u8, cat_name),
-            .is_active = is_active,
-        });
-    }
-
-    return .{
-        .arena = arena,
-        .products = try products.toOwnedSlice(alloc),
-        .active_product_count = active_count,
-        .category_count = cat_items.len,
-        .branch_count = branch_count,
-        .response_ms = response_ms,
-    };
-}
-
-fn extractArray(val: std.json.Value) ?[]const std.json.Value {
-    return switch (val) {
-        .array => |arr| arr.items,
-        .object => |obj| blk: {
-            const data = obj.get("data") orelse break :blk null;
-            break :blk if (data == .array) data.array.items else null;
-        },
-        else => null,
-    };
-}
-
-fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const val = obj.get(key) orelse return null;
-    return if (val == .string) val.string else null;
-}
-
-fn getBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
-    const val = obj.get(key) orelse return null;
-    return if (val == .bool) val.bool else null;
-}
-
-fn getInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
-        .integer => |n| n,
-        .float => |f| @intFromFloat(@round(f)),
-        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch null,
-        else => null,
-    };
-}
-
-pub const WakeFn = *const fn (?*anyopaque) void;
+pub const LoginSubmit = struct {
+    email: []const u8,
+    password: []const u8,
+};
 
 /// Background non-blocking fetcher with race-free atomic handoff.
 pub const Fetcher = struct {
@@ -237,10 +68,21 @@ pub const Fetcher = struct {
     const Job = struct {
         gpa: std.mem.Allocator,
         timeout_s: f64,
-        wake_fn: ?WakeFn,
-        wake_ctx: ?*anyopaque,
+        days: u16,
+        login_email: ?[]u8 = null,
+        login_password: ?[]u8 = null,
         state: std.atomic.Value(u8) = .init(state_running),
         result: FetchResult = .{ .err = .{} },
+
+        fn freeLogin(j: *Job) void {
+            if (j.login_email) |e| j.gpa.free(e);
+            if (j.login_password) |p| {
+                @memset(p, 0);
+                j.gpa.free(p);
+            }
+            j.login_email = null;
+            j.login_password = null;
+        }
     };
 
     pub fn init(gpa: std.mem.Allocator) Fetcher {
@@ -251,16 +93,27 @@ pub const Fetcher = struct {
         return f.job != null;
     }
 
-    pub fn start(f: *Fetcher, is_cold_start: bool, wake_fn: ?WakeFn, wake_ctx: ?*anyopaque) bool {
+    pub fn start(f: *Fetcher, is_cold_start: bool, days: u16, login_submit: ?LoginSubmit) bool {
         if (f.job != null) return false;
         const job = f.gpa.create(Job) catch return false;
         job.* = .{
             .gpa = f.gpa,
             .timeout_s = if (is_cold_start) cold_start_timeout_s else normal_timeout_s,
-            .wake_fn = wake_fn,
-            .wake_ctx = wake_ctx,
+            .days = days,
         };
+        if (login_submit) |sub| {
+            job.login_email = f.gpa.dupe(u8, sub.email) catch {
+                f.gpa.destroy(job);
+                return false;
+            };
+            job.login_password = f.gpa.dupe(u8, sub.password) catch {
+                job.freeLogin();
+                f.gpa.destroy(job);
+                return false;
+            };
+        }
         const thread = std.Thread.spawn(.{}, workerMain, .{job}) catch {
+            job.freeLogin();
             f.gpa.destroy(job);
             return false;
         };
@@ -273,6 +126,7 @@ pub const Fetcher = struct {
         const job = f.job orelse return null;
         if (job.state.load(.acquire) != state_ready) return null;
         const res = job.result;
+        job.freeLogin();
         f.gpa.destroy(job);
         f.job = null;
         return res;
@@ -284,24 +138,29 @@ pub const Fetcher = struct {
         if (job.state.swap(state_orphaned, .acq_rel) == state_ready) {
             var res = job.result;
             res.deinit();
+            job.freeLogin();
             f.gpa.destroy(job);
         }
     }
 
     fn workerMain(job: *Job) void {
-        job.result = fetchSync(job.gpa, job.timeout_s);
+        job.result = fetchSync(job.gpa, job.timeout_s, job.days, job.login_email, job.login_password);
         if (job.state.cmpxchgStrong(state_running, state_ready, .acq_rel, .acquire)) |_| {
-            // App already deinitialized while worker was running.
             var res = job.result;
             res.deinit();
+            job.freeLogin();
             job.gpa.destroy(job);
-            return;
         }
-        if (job.wake_fn) |wake| wake(job.wake_ctx);
     }
 };
 
-fn fetchSync(gpa: std.mem.Allocator, timeout_s: f64) FetchResult {
+fn fetchSync(
+    gpa: std.mem.Allocator,
+    timeout_s: f64,
+    days: u16,
+    login_email: ?[]const u8,
+    login_password: ?[]const u8,
+) FetchResult {
     const t0 = monotonicSeconds();
 
     var prod_res = http.send(gpa, .{ .url = products_url, .timeout = timeout_s });
@@ -310,9 +169,7 @@ fn fetchSync(gpa: std.mem.Allocator, timeout_s: f64) FetchResult {
         return .{ .err = formatHttpError("Không tải được sản phẩm", prod_res.status(), prod_res.err()) };
     }
 
-    // Once the first request wakes the backend, remaining calls use normal timeout.
     const rest_timeout = @min(timeout_s, normal_timeout_s);
-
     var cat_res = http.send(gpa, .{ .url = categories_url, .timeout = rest_timeout });
     defer cat_res.deinit();
     if (cat_res.status() != 200) {
@@ -326,10 +183,99 @@ fn fetchSync(gpa: std.mem.Allocator, timeout_s: f64) FetchResult {
     }
 
     const elapsed_ms: u64 = @intFromFloat(@max(1.0, (monotonicSeconds() - t0) * 1000.0));
-    const snap = parseSnapshot(gpa, prod_res.body(), cat_res.body(), branch_res.body(), elapsed_ms) catch {
+    var snap = parseSnapshot(gpa, prod_res.body(), cat_res.body(), branch_res.body(), elapsed_ms) catch {
         return .{ .err = ErrorMsg.fromSlice("Dữ liệu phản hồi từ server không hợp lệ") };
     };
+    snap.days = days;
+
+    var creds: ?auth_store.SavedCreds = null;
+    defer if (creds) |*cr| cr.deinit(gpa);
+
+    if (login_email != null and login_password != null) {
+        const tok = auth_store.login(gpa, login_email.?, login_password.?, rest_timeout) catch |e| {
+            snap.auth_state = if (e == error.InvalidCredentials) .invalid_credentials else .logged_out;
+            return .{ .ok = snap };
+        };
+        auth_store.save(gpa, login_email.?, login_password.?, tok) catch {};
+        creds = .{
+            .email = gpa.dupe(u8, login_email.?) catch {
+                gpa.free(tok);
+                return .{ .ok = snap };
+            },
+            .password = gpa.dupe(u8, login_password.?) catch {
+                gpa.free(tok);
+                return .{ .ok = snap };
+            },
+            .token = tok,
+        };
+    } else {
+        creds = auth_store.load(gpa);
+    }
+
+    if (creds) |*cr| {
+        fetchAdminIntoSnapshot(gpa, &snap, cr, days, rest_timeout);
+    }
     return .{ .ok = snap };
+}
+
+fn fetchAdminIntoSnapshot(
+    gpa: std.mem.Allocator,
+    snap: *ShopSnapshot,
+    cr: *auth_store.SavedCreds,
+    days: u16,
+    timeout_s: f64,
+) void {
+    var url_buf: [128]u8 = undefined;
+    // Backend reads ?range=7d|30d|90d (parseRangeDays) — a "days" param is ignored.
+    const overview_url = std.fmt.bufPrint(&url_buf, "{s}/analytics/admin-overview?range={d}d", .{ base_url, days }) catch return;
+
+    var attempt: u8 = 0;
+    while (attempt < 2) : (attempt += 1) {
+        if (cr.token.len == 0) {
+            const new_tok = auth_store.login(gpa, cr.email, cr.password, timeout_s) catch |e| {
+                if (e == error.InvalidCredentials) snap.auth_state = .invalid_credentials;
+                return;
+            };
+            @memset(cr.token, 0);
+            gpa.free(cr.token);
+            cr.token = new_tok;
+            auth_store.save(gpa, cr.email, cr.password, cr.token) catch {};
+        }
+
+        const auth_header = std.fmt.allocPrint(gpa, "Bearer {s}", .{cr.token}) catch return;
+        defer gpa.free(auth_header);
+        const headers = [_]http.Header{.{ .name = "Authorization", .value = auth_header }};
+
+        var ov_res = http.send(gpa, .{ .url = overview_url, .headers = &headers, .timeout = timeout_s });
+        defer ov_res.deinit();
+
+        if (ov_res.status() == 401 and attempt == 0) {
+            @memset(cr.token, 0);
+            gpa.free(cr.token);
+            cr.token = gpa.dupe(u8, "") catch return;
+            continue;
+        }
+        if (ov_res.status() == 401 or ov_res.status() == 403) {
+            snap.auth_state = .invalid_credentials;
+            return;
+        }
+        if (ov_res.status() != 200) {
+            snap.auth_state = .authenticated;
+            return;
+        }
+
+        var ord_res = http.send(gpa, .{ .url = orders_url, .headers = &headers, .timeout = timeout_s });
+        defer ord_res.deinit();
+        const ord_body: ?[]const u8 = if (ord_res.status() == 200) ord_res.body() else null;
+
+        if (parseAdminOverview(snap.arena.allocator(), ov_res.body(), ord_body)) |admin| {
+            snap.admin = admin;
+            snap.auth_state = .authenticated;
+        } else |_| {
+            snap.auth_state = .authenticated;
+        }
+        return;
+    }
 }
 
 fn formatHttpError(prefix: []const u8, status: u16, err_text: []const u8) ErrorMsg {

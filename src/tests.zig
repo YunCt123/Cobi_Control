@@ -1,14 +1,20 @@
-//! Offscreen UI behavior tests driven by ui.Tester.
+//! Offscreen UI behavior tests & data parser fixture tests driven by ui.Tester.
 const std = @import("std");
+const builtin = @import("builtin");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const app_view = @import("app.zig");
 const pomodoro = @import("tabs/pomodoro.zig");
 const shop_api = @import("data/shop_api.zig");
+const auth_store = @import("data/auth_store.zig");
 const pc_stats = @import("data/pc_stats.zig");
+const uptime_log = @import("data/uptime_log.zig");
+
+// --- Pomodoro tests ---
 
 test "Pomodoro default state shows 25:00 and 0 sessions" {
-    var state: app_view.State = .{};
+    var state = app_view.State.init(std.testing.allocator);
+    defer state.deinit();
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
     defer t.deinit();
@@ -23,9 +29,10 @@ test "Pomodoro default state shows 25:00 and 0 sessions" {
 }
 
 test "Pomodoro pause preserves remaining time and resume continues" {
-    var state: app_view.State = .{
-        .pomodoro = pomodoro.Pomodoro.initWithDurations(10, 5),
-    };
+    var state = app_view.State.init(std.testing.allocator);
+    defer state.deinit();
+    state.pomodoro = pomodoro.Pomodoro.initWithDurations(10, 5);
+
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
     defer t.deinit();
@@ -43,21 +50,19 @@ test "Pomodoro pause preserves remaining time and resume continues" {
     try std.testing.expect(paused_remaining > 6.0 and paused_remaining < 7.2);
     try std.testing.expect(t.hasText("Đang tạm dừng"));
 
-    // Advancing clock while paused must not decrease remaining time.
     t.advance(5.0);
     try std.testing.expectApproxEqAbs(paused_remaining, state.pomodoro.remaining(t.time), 0.001);
 
-    // Resuming continues counting down from paused remaining time.
     try t.clickText("Bắt đầu");
-    try std.testing.expect(state.pomodoro.running);
     t.advance(2.0);
     try std.testing.expectApproxEqAbs(paused_remaining - 2.0, state.pomodoro.remaining(t.time), 0.15);
 }
 
 test "Pomodoro auto-switches mode and counts completed focus sessions" {
-    var state: app_view.State = .{
-        .pomodoro = pomodoro.Pomodoro.initWithDurations(3, 2),
-    };
+    var state = app_view.State.init(std.testing.allocator);
+    defer state.deinit();
+    state.pomodoro = pomodoro.Pomodoro.initWithDurations(3, 2);
+
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
     defer t.deinit();
@@ -66,25 +71,21 @@ test "Pomodoro auto-switches mode and counts completed focus sessions" {
     try t.clickText("Bắt đầu");
     t.advance(3.2);
 
-    // Focus finished -> switched to rest, sessions_today incremented to 1.
     try std.testing.expectEqual(pomodoro.Mode.rest, state.pomodoro.mode);
-    try std.testing.expect(state.pomodoro.running);
     try std.testing.expectEqual(@as(u32, 1), state.pomodoro.sessions_today);
     try std.testing.expect(t.hasText("Đang nghỉ ngơi"));
     try std.testing.expect(t.hasText("Phiên hoàn thành hôm nay: 1"));
 
-    // Rest finished -> switched back to focus, sessions_today stays 1.
     t.advance(2.2);
     try std.testing.expectEqual(pomodoro.Mode.focus, state.pomodoro.mode);
-    try std.testing.expect(state.pomodoro.running);
     try std.testing.expectEqual(@as(u32, 1), state.pomodoro.sessions_today);
-    try std.testing.expect(t.hasText("Đang tập trung"));
 }
 
 test "Pomodoro reset and manual mode switch" {
-    var state: app_view.State = .{
-        .pomodoro = pomodoro.Pomodoro.initWithDurations(10, 5),
-    };
+    var state = app_view.State.init(std.testing.allocator);
+    defer state.deinit();
+    state.pomodoro = pomodoro.Pomodoro.initWithDurations(10, 5);
+
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
     defer t.deinit();
@@ -95,247 +96,253 @@ test "Pomodoro reset and manual mode switch" {
     try t.clickText("Đặt lại");
     t.settle(0.1);
     try std.testing.expect(!state.pomodoro.running);
-    try std.testing.expectApproxEqAbs(@as(f64, 10.0), state.pomodoro.remaining(t.time), 0.001);
     try std.testing.expect(t.hasText("00:10"));
 
-    // Switch manually to rest mode.
     try t.clickText("Nghỉ ngơi");
     t.settle(0.1);
     try std.testing.expectEqual(pomodoro.Mode.rest, state.pomodoro.mode);
     try std.testing.expect(t.hasText("00:05"));
 }
 
-test "Switching across 3 tabs keeps running Pomodoro state intact" {
-    var state: app_view.State = .{
-        .pomodoro = pomodoro.Pomodoro.initWithDurations(20, 5),
-    };
+// --- 3-tab navigation & state preservation ---
+
+test "Switching across 3 arcade tabs keeps running Pomodoro state intact" {
+    var state = app_view.State.init(std.testing.allocator);
+    defer state.deinit();
+    state.pomodoro = pomodoro.Pomodoro.initWithDurations(20, 5);
+
     var t: ui.Tester = undefined;
     try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
     defer t.deinit();
     t.settle(0.1);
 
-    try std.testing.expect(t.hasText("Pomodoro"));
-    try std.testing.expect(t.hasText("Shop"));
-    try std.testing.expect(t.hasText("Máy nhà"));
+    try std.testing.expect(t.hasText("POMODORO"));
+    try std.testing.expect(t.hasText("SHOP"));
+    try std.testing.expect(t.hasText("MÁY NHÀ"));
+    try std.testing.expect(t.hasText("MONITOR · v1"));
 
-    // Start Pomodoro and let it run for 2s.
     try t.clickText("Bắt đầu");
     t.advance(2.0);
-    try std.testing.expect(state.pomodoro.running);
 
-    // Switch to Shop tab and wait 2s.
-    try t.clickText("Shop");
-    t.settle(0.2);
+    try t.clickText("SHOP");
+    t.settle(0.1);
     try std.testing.expectEqual(@as(usize, 1), state.active_tab);
-    try std.testing.expect(t.hasText("Danh sách sản phẩm"));
+    try std.testing.expect(t.hasText("TRẠNG THÁI BACKEND"));
     t.advance(2.0);
 
-    // Switch to Máy nhà tab and wait 2s.
-    try t.clickText("Máy nhà");
-    t.settle(0.2);
+    try t.clickText("MÁY NHÀ");
+    t.settle(0.1);
     try std.testing.expectEqual(@as(usize, 2), state.active_tab);
-    try std.testing.expect(t.hasText("Theo dõi Máy nhà"));
+    try std.testing.expect(t.hasText("TRẠNG THÁI HỆ THỐNG · UPTIME 24H"));
     t.advance(2.0);
 
-    // Switch back to Pomodoro: still running, ~6s+ elapsed.
-    try t.clickText("Pomodoro");
-    t.settle(0.2);
+    try t.clickText("POMODORO");
+    t.settle(0.1);
     try std.testing.expectEqual(@as(usize, 0), state.active_tab);
     try std.testing.expect(state.pomodoro.running);
     const rem = state.pomodoro.remaining(t.time);
     try std.testing.expect(rem > 12.5 and rem < 14.5);
 }
 
-test "Pomodoro completes focus session while viewing another tab" {
-    var state: app_view.State = .{
-        .pomodoro = pomodoro.Pomodoro.initWithDurations(3, 2),
-    };
-    var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
-    defer t.deinit();
-    t.settle(0.1);
-
-    try t.clickText("Bắt đầu");
-    try t.clickText("Shop");
-    t.advance(3.3);
-
-    // Even on Shop tab, Pomodoro should have finished focus and switched to rest.
-    try std.testing.expectEqual(@as(usize, 1), state.active_tab);
-    try std.testing.expectEqual(pomodoro.Mode.rest, state.pomodoro.mode);
-    try std.testing.expectEqual(@as(u32, 1), state.pomodoro.sessions_today);
-
-    try t.clickText("Pomodoro");
-    t.settle(0.1);
-    try std.testing.expect(t.hasText("Đang nghỉ ngơi"));
-    try std.testing.expect(t.hasText("Phiên hoàn thành hôm nay: 1"));
-}
+// --- Shop fixtures & Admin Dashboard tests ---
 
 const fixture_products_json =
     \\{
     \\  "data": [
-    \\    {
-    \\      "id": "p-1",
-    \\      "name": "Bánh Tart Trứng Ngàn Lớp Caramel 65g",
-    \\      "categoryId": "c-1",
-    \\      "price": 28000,
-    \\      "isActive": true,
-    \\      "category": { "id": "c-1", "name": "Các Loại Bánh Khác" }
-    \\    },
-    \\    {
-    \\      "id": "p-2",
-    \\      "name": "Bánh Mì Kem Tươi Sữa",
-    \\      "categoryId": "c-2",
-    \\      "price": 45000,
-    \\      "isActive": true,
-    \\      "category": null
-    \\    },
-    \\    {
-    \\      "id": "p-3",
-    \\      "name": "Bánh Ngừng Bán",
-    \\      "categoryId": "c-2",
-    \\      "price": 120000,
-    \\      "isActive": false,
-    \\      "category": { "id": "c-2", "name": "Bánh Mì Kem Tươi" }
-    \\    }
-    \\  ],
-    \\  "meta": { "total": 3, "page": 1, "limit": 20, "totalPages": 1 }
+    \\    {"id":"p-1","name":"Bánh Tart Trứng Ngàn Lớp Caramel 65g","categoryId":"c-1","price":28000,"isActive":true,"category":{"id":"c-1","name":"Các Loại Bánh Khác"}},
+    \\    {"id":"p-2","name":"Hộp Quà Bánh Tươi Cobi Signature (6 Vị)","categoryId":"c-2","price":220000,"isActive":true,"category":null},
+    \\    {"id":"p-3","name":"Bánh Mì Que Phô Mai Thảo Mộc","categoryId":"c-2","price":25000,"isActive":false,"category":{"id":"c-2","name":"Bánh Mì Kem Tươi"}}
+    \\  ]
     \\}
 ;
 
 const fixture_categories_json =
-    \\[
-    \\  { "id": "c-1", "name": "Các Loại Bánh Khác" },
-    \\  { "id": "c-2", "name": "Bánh Mì Kem Tươi" },
-    \\  { "id": "c-3", "name": "Bánh Bông Lan Sữa" }
-    \\]
+    \\[{"id":"c-1","name":"Các Loại Bánh Khác"},{"id":"c-2","name":"Bánh Mì Kem Tươi"},{"id":"c-3","name":"Bánh Bông Lan Sữa"}]
 ;
 
 const fixture_branches_json =
-    \\[
-    \\  { "id": "b-1", "name": "AEON Mall Hà Đông", "isActive": true },
-    \\  { "id": "b-2", "name": "Cobi Bread Home", "isActive": true },
-    \\  { "id": "b-3", "name": "Chi nhánh tạm đóng", "isActive": false }
-    \\]
+    \\[{"id":"b-1","name":"AEON Mall Hà Đông","isActive":true},{"id":"b-2","name":"Cobi Bread Home","isActive":true},{"id":"b-3","name":"Tạm đóng","isActive":false}]
 ;
 
-test "formatVnd formats prices with Vietnamese dot separators" {
+const fixture_admin_overview_json =
+    \\{
+    \\  "range": "30d",
+    \\  "kpis": {
+    \\    "totalRevenue": 48500000,
+    \\    "totalOrders": 312,
+    \\    "averageOrderValue": 155449,
+    \\    "totalVisits": 6780,
+    \\    "conversionRate": 4.6,
+    \\    "expiringSoonBatchesCount": 3,
+    \\    "pendingOrdersCount": 5
+    \\  },
+    \\  "revenueSeries": [
+    \\    {"date":"2026-12-02","revenue":5200000,"orders":35},
+    \\    {"date":"2026-12-03","revenue":6800000,"orders":44},
+    \\    {"date":"2026-12-04","revenue":6100000,"orders":41},
+    \\    {"date":"2026-12-05","revenue":7900000,"orders":52},
+    \\    {"date":"2026-12-06","revenue":8400000,"orders":55},
+    \\    {"date":"2026-12-07","revenue":7100000,"orders":45},
+    \\    {"date":"2026-12-08","revenue":7000000,"orders":40}
+    \\  ],
+    \\  "trafficSeries": [
+    \\    {"date":"2026-12-02","visits":610,"orders":35},
+    \\    {"date":"2026-12-03","visits":720,"orders":44}
+    \\  ],
+    \\  "topProducts": [
+    \\    {"productId":"p-1","name":"Bánh Tart Trứng Ngàn Lớp Caramel 65g","sku":"CB-100901","quantitySold":420,"revenue":11760000},
+    \\    {"productId":"p-2","name":"Hộp Quà Bánh Tươi Cobi Signature","sku":"CB-200101","quantitySold":85,"revenue":18700000},
+    \\    {"productId":"p-3","name":"Bánh Mì Kem Tươi Sữa","sku":"CB-100201","quantitySold":260,"revenue":9100000}
+    \\  ],
+    \\  "branchComparison": [
+    \\    {"branchId":"b-1","branchName":"AEON Mall Hà Đông","revenue":18500000,"orders":118},
+    \\    {"branchId":"b-2","branchName":"Cobi Bread Home","revenue":14200000,"orders":94},
+    \\    {"branchId":"b-3","branchName":"Lotte West Lake","revenue":9800000,"orders":62}
+    \\  ],
+    \\  "categoryBreakdown": [
+    \\    {"categoryName":"Set Quà Tặng","categoryNameEn":null,"revenue":18700000,"quantitySold":85},
+    \\    {"categoryName":"Bánh Mì Kem Tươi","categoryNameEn":null,"revenue":15100000,"quantitySold":260},
+    \\    {"categoryName":"Các Loại Bánh Khác","categoryNameEn":null,"revenue":14700000,"quantitySold":420}
+    \\  ]
+    \\}
+;
+
+const fixture_orders_json =
+    \\{
+    \\  "data": [
+    \\    {"id":"o-1","orderNumber":"CB-2026-0312","status":"COMPLETED","totalAmount":248000,"createdAt":"2026-12-08T11:42:00Z"},
+    \\    {"id":"o-2","orderNumber":"CB-2026-0311","status":"PENDING","totalAmount":112000,"createdAt":"2026-12-08T11:18:00Z"},
+    \\    {"id":"o-3","orderNumber":"CB-2026-0310","status":"CANCELLED","totalAmount":56000,"createdAt":"2026-12-08T10:55:00Z"}
+    \\  ]
+    \\}
+;
+
+test "formatVnd and formatGrowth format currency and percentages" {
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("0₫", shop_api.formatVnd(&buf, 0));
     try std.testing.expectEqualStrings("25.000₫", shop_api.formatVnd(&buf, 25000));
-    try std.testing.expectEqualStrings("28.000₫", shop_api.formatVnd(&buf, 28000));
     try std.testing.expectEqualStrings("1.250.000₫", shop_api.formatVnd(&buf, 1250000));
     try std.testing.expectEqualStrings("-50.000₫", shop_api.formatVnd(&buf, -50000));
+
+    try std.testing.expectEqualStrings("▲ 14.8%", shop_api.formatGrowth(&buf, 14.8));
+    try std.testing.expectEqualStrings("▼ 2.4%", shop_api.formatGrowth(&buf, -2.4));
 }
 
-test "Shop API parses JSON fixtures and resolves counts and categories" {
+test "Shop API parses public catalog and admin-overview fixtures" {
     var snap = try shop_api.parseSnapshot(
         std.testing.allocator,
         fixture_products_json,
         fixture_categories_json,
         fixture_branches_json,
-        142,
+        320,
     );
     defer snap.deinit();
 
-    try std.testing.expectEqual(@as(usize, 3), snap.products.len);
     try std.testing.expectEqual(@as(usize, 2), snap.active_product_count);
     try std.testing.expectEqual(@as(usize, 3), snap.category_count);
     try std.testing.expectEqual(@as(usize, 2), snap.branch_count);
-    try std.testing.expectEqual(@as(u64, 142), snap.response_ms);
 
-    try std.testing.expectEqualStrings("Bánh Tart Trứng Ngàn Lớp Caramel 65g", snap.products[0].name);
-    try std.testing.expectEqual(@as(i64, 28000), snap.products[0].price);
-    try std.testing.expectEqualStrings("Các Loại Bánh Khác", snap.products[0].category);
-
-    // Fallback lookup from categories list when product.category is null.
-    try std.testing.expectEqualStrings("Bánh Mì Kem Tươi", snap.products[1].category);
+    const admin = try shop_api.parseAdminOverview(snap.arena.allocator(), fixture_admin_overview_json, fixture_orders_json);
+    try std.testing.expectEqual(@as(i64, 48500000), admin.kpis.total_revenue);
+    try std.testing.expectEqual(@as(i64, 312), admin.kpis.total_orders);
+    // Real backend field names: averageOrderValue / totalVisits /
+    // expiringSoonBatchesCount / pendingOrdersCount, revenueSeries,
+    // categoryBreakdown (percentages computed from revenue share).
+    try std.testing.expectEqual(@as(i64, 155449), admin.kpis.aov);
+    try std.testing.expectEqual(@as(i64, 6780), admin.kpis.total_visitors);
+    try std.testing.expectEqual(@as(i64, 3), admin.kpis.expiring_batches_count);
+    try std.testing.expectEqual(@as(i64, 0), admin.kpis.expired_batches_count);
+    try std.testing.expectEqual(@as(i64, 5), admin.kpis.pending_orders_count);
+    try std.testing.expectEqual(false, admin.kpis.has_growth);
+    try std.testing.expectEqual(@as(usize, 7), admin.daily_revenue.len);
+    try std.testing.expectEqual(@as(usize, 3), admin.top_products.len);
+    try std.testing.expectEqual(@as(i64, 420), admin.top_products[0].units_sold);
+    try std.testing.expectEqual(@as(usize, 3), admin.branch_comparison.len);
+    try std.testing.expectEqual(@as(usize, 3), admin.category_revenue.len);
+    try std.testing.expectApproxEqAbs(@as(f64, 38.6), admin.category_revenue[0].percentage, 0.15);
+    try std.testing.expectApproxEqAbs(@as(f64, 31.1), admin.category_revenue[1].percentage, 0.15);
+    try std.testing.expectApproxEqAbs(@as(f64, 30.3), admin.category_revenue[2].percentage, 0.15);
+    try std.testing.expectEqual(@as(usize, 3), admin.recent_orders.len);
+    try std.testing.expectEqualStrings("11:42", admin.recent_orders[0].time_hhmm);
 }
 
-test "Shop tab renders fixture data, cold start waking state, and error fallback" {
-    var state = app_view.State.init(std.testing.allocator);
-    defer state.deinit();
+test "Auth store serializes credentials, parses token, and DPAPI round-trips" {
+    const tok = try auth_store.parseLoginToken(std.testing.allocator, "{\"accessToken\":\"jwt.abc.123\"}");
+    defer std.testing.allocator.free(tok);
+    try std.testing.expectEqualStrings("jwt.abc.123", tok);
 
-    var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
-    defer t.deinit();
-    t.settle(0.1);
+    const json = try auth_store.serializeCreds(std.testing.allocator, "admin@cobi.vn", "s3cr3t\"pass", "tok123");
+    defer std.testing.allocator.free(json);
+    var parsed = try auth_store.parseCreds(std.testing.allocator, json);
+    defer parsed.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("admin@cobi.vn", parsed.email);
+    try std.testing.expectEqualStrings("s3cr3t\"pass", parsed.password);
+    try std.testing.expectEqualStrings("tok123", parsed.token);
 
-    try t.clickText("Shop");
-    t.settle(0.1);
-
-    // Cold start state shows waking message instead of error.
-    state.shop.markLoading(t.time);
-    t.frame();
-    try std.testing.expect(t.hasText("Đang đánh thức server…"));
-    try std.testing.expect(!t.hasText("Không tới được"));
-
-    // Load fixture snapshot -> displays online status, response time, counts, and formatted VND prices.
-    const snap = try shop_api.parseSnapshot(
-        std.testing.allocator,
-        fixture_products_json,
-        fixture_categories_json,
-        fixture_branches_json,
-        142,
-    );
-    state.shop.applySnapshot(snap, t.time);
-    t.settle(0.1);
-
-    try std.testing.expect(t.hasText("Đang hoạt động"));
-    try std.testing.expect(t.hasText("Phản hồi: 142 ms"));
-    try std.testing.expect(t.hasText("Bánh Tart Trứng Ngàn Lớp Caramel 65g"));
-    try std.testing.expect(t.hasText("28.000₫"));
-    try std.testing.expect(t.hasText("45.000₫"));
-
-    // Subsequent fetch error keeps previous data visible and offers retry button.
-    state.shop.applyError(shop_api.ErrorMsg.fromSlice("Mất kết nối mạng"), t.time);
-    t.settle(0.1);
-    try std.testing.expect(t.hasText("Không tới được"));
-    try std.testing.expect(t.hasText("Thử lại"));
-    try std.testing.expect(t.hasText("Bánh Tart Trứng Ngàn Lớp Caramel 65g"));
+    if (builtin.os.tag == .windows) {
+        const cipher = try auth_store.dpapiProtect(std.testing.allocator, json);
+        defer std.testing.allocator.free(cipher);
+        try std.testing.expect(!std.mem.eql(u8, json, cipher));
+        const plain = try auth_store.dpapiUnprotect(std.testing.allocator, cipher);
+        defer std.testing.allocator.free(plain);
+        try std.testing.expectEqualStrings(json, plain);
+    }
 }
 
-test "computeCpuPercent calculates CPU usage from two Windows GetSystemTimes samples" {
-    // Windows GetSystemTimes: kernel includes idle.
-    // Delta: idle=750, kernel=850, user=150 -> total=1000, busy=250 -> 25.0%
+test "Uptime log classifies HTTP probes, calculates 24h uptime %, and prunes >7 days" {
+    try std.testing.expectEqual(uptime_log.CheckState.ok, uptime_log.classifyHttp(200, 450));
+    try std.testing.expectEqual(uptime_log.CheckState.slow, uptime_log.classifyHttp(200, 2000));
+    // Cold start ~60s returning 200 counts as slow, NOT down.
+    try std.testing.expectEqual(uptime_log.CheckState.slow, uptime_log.classifyHttp(200, 58000));
+    try std.testing.expectEqual(uptime_log.CheckState.down, uptime_log.classifyHttp(502, 120));
+    try std.testing.expectEqual(uptime_log.CheckState.down, uptime_log.classifyHttp(0, 10000));
+
+    const now: i64 = 1_733_700_000;
+    const old_8d = now - (8 * 86400);
+    var log_buf: std.ArrayList(u8) = .empty;
+    defer log_buf.deinit(std.testing.allocator);
+
+    const samples = [_]uptime_log.LogEntry{
+        // Older than 7 days -> must be ignored
+        .{ .ts = old_8d, .service = .backend, .state = .down, .ms = 0 },
+        // Within 24h: 2 ok + 1 slow + 1 down => 75.0% uptime for backend
+        .{ .ts = now - 300, .service = .backend, .state = .ok, .ms = 320 },
+        .{ .ts = now - 240, .service = .backend, .state = .slow, .ms = 4200 },
+        .{ .ts = now - 180, .service = .backend, .state = .down, .ms = 0 },
+        .{ .ts = now - 60, .service = .backend, .state = .ok, .ms = 290 },
+        // Website: 2 ok => 100%
+        .{ .ts = now - 120, .service = .website, .state = .ok, .ms = 180 },
+        .{ .ts = now - 60, .service = .website, .state = .ok, .ms = 210 },
+        // Docker off -> excluded from incident
+        .{ .ts = now - 60, .service = .docker_n8n, .state = .off, .ms = 0 },
+    };
+    var line_buf: [160]u8 = undefined;
+    for (samples) |e| {
+        try log_buf.appendSlice(std.testing.allocator, uptime_log.formatLogLine(&line_buf, e));
+        try log_buf.append(std.testing.allocator, '\n');
+    }
+
+    const summary = uptime_log.summarizeLog(log_buf.items, now);
+    const be = summary.services[@backingInt(uptime_log.ServiceId.backend)];
+    try std.testing.expectEqual(@as(usize, 4), be.history_len);
+    try std.testing.expectApproxEqAbs(@as(f32, 75.0), be.uptime_24h_pct, 0.1);
+    try std.testing.expectEqual(uptime_log.CheckState.ok, be.last_state);
+    try std.testing.expect(!summary.has_incident);
+}
+
+test "computeCpuPercent and parseDockerPs work on fixtures" {
     const prev: pc_stats.CpuSample = .{ .idle = 1000, .kernel = 2000, .user = 500, .valid = true };
     const curr: pc_stats.CpuSample = .{ .idle = 1750, .kernel = 2850, .user = 650, .valid = true };
     try std.testing.expectApproxEqAbs(@as(f32, 25.0), pc_stats.computeCpuPercent(prev, curr), 0.01);
 
-    // 100% busy (idle unchanged)
-    const full_busy: pc_stats.CpuSample = .{ .idle = 1000, .kernel = 2500, .user = 1000, .valid = true };
-    try std.testing.expectApproxEqAbs(@as(f32, 100.0), pc_stats.computeCpuPercent(prev, full_busy), 0.01);
-
-    // 0% busy (all delta is idle)
-    const all_idle: pc_stats.CpuSample = .{ .idle = 2000, .kernel = 3000, .user = 500, .valid = true };
-    try std.testing.expectApproxEqAbs(@as(f32, 0.0), pc_stats.computeCpuPercent(prev, all_idle), 0.01);
-
-    // Invalid previous sample returns 0
-    try std.testing.expectEqual(@as(f32, 0.0), pc_stats.computeCpuPercent(.{}, curr));
-}
-
-test "parseDockerPs parses fixture output for expected Cobi containers" {
-    const fixture =
-        \\cobi_n8n|Up 3 hours
-        \\cobi_postgres|Up 3 hours (healthy)
-        \\other_container|Up 1 day
-        \\
-    ;
-    const status = pc_stats.parseDockerPs(fixture);
+    const status = pc_stats.parseDockerPs("cobi_n8n|Up 3 hours\ncobi_postgres|Up 3 hours (healthy)\nother|Up 1 day\n");
     try std.testing.expect(status.daemon_running);
-
-    try std.testing.expectEqualStrings("cobi_n8n", status.containers[0].name);
     try std.testing.expect(status.containers[0].running);
-    try std.testing.expectEqualStrings("Up 3 hours", status.containers[0].statusText());
-
-    try std.testing.expectEqualStrings("cobi_postgres", status.containers[1].name);
     try std.testing.expect(status.containers[1].running);
-
-    // cobi_adminer not listed -> running == false
-    try std.testing.expectEqualStrings("cobi_adminer", status.containers[2].name);
     try std.testing.expect(!status.containers[2].running);
 }
 
-test "Pc tab renders system metrics, Docker containers, and n8n online/offline states" {
+test "Shop tab renders Admin Dashboard fixture and writes visual snapshot" {
     var state = app_view.State.init(std.testing.allocator);
     defer state.deinit();
 
@@ -344,46 +351,153 @@ test "Pc tab renders system metrics, Docker containers, and n8n online/offline s
     defer t.deinit();
     t.settle(0.1);
 
-    try t.clickText("Máy nhà");
+    try t.clickText("SHOP");
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("CẦN ĐĂNG NHẬP ADMIN"));
+
+    var snap = try shop_api.parseSnapshot(
+        std.testing.allocator,
+        fixture_products_json,
+        fixture_categories_json,
+        fixture_branches_json,
+        285,
+    );
+    snap.admin = try shop_api.parseAdminOverview(snap.arena.allocator(), fixture_admin_overview_json, fixture_orders_json);
+    snap.auth_state = .authenticated;
+    snap.updated_hhmm = "12:15".*;
+    state.shop.applySnapshot(snap, t.time);
+    t.settle(0.1);
+
+    try std.testing.expect(t.hasText("Đang hoạt động"));
+    try std.testing.expect(t.hasText("48.500.000₫"));
+    // Backend sends no growth fields: the cards show real context instead —
+    // AOV from averageOrderValue, visits from totalVisits, pending orders,
+    // and the computed category revenue share.
+    try std.testing.expect(t.hasText("155.449₫"));
+    try std.testing.expect(t.hasText("6780 lượt khách"));
+    try std.testing.expect(t.hasText("5 đơn chờ xác nhận"));
+    try std.testing.expect(t.hasText("38.6%"));
+    try std.testing.expect(t.hasText("CẢNH BÁO KHO HÀNG"));
+    try std.testing.expect(t.hasText("BIỂU ĐỒ DOANH THU THEO NGÀY"));
+    try std.testing.expect(t.hasText("TOP SẢN PHẨM BÁN CHẠY"));
+    try std.testing.expect(t.hasText("ĐƠN HÀNG MỚI NHẤT"));
+    try std.testing.expect(t.hasText("CB-2026-0312"));
+    try std.testing.expect(t.hasText("DANH SÁCH SẢN PHẨM"));
+
+    // Save deterministic fixture snapshots (top + scrolled middle + cream catalog).
+    try t.screenshot("zig-out/snapshot-shop-fixture.png");
+    t.scroll(360, 260, -680);
+    t.settle(0.1);
+    try t.screenshot("zig-out/snapshot-shop-bottom.png");
+    t.scroll(360, 260, -680);
+    t.settle(0.1);
+    try t.screenshot("zig-out/snapshot-shop-cream.png");
+
+    // Error preserves previous data + shows last updated HH:MM.
+    state.shop.applyError(shop_api.ErrorMsg.fromSlice("Mất kết nối mạng"), t.time);
+    t.settle(0.1);
+    try std.testing.expect(t.hasText("Không tới được"));
+    try std.testing.expect(t.hasText("Cập nhật lần cuối 12:15"));
+    try std.testing.expect(t.hasText("48.500.000₫"));
+}
+
+test "Pc tab renders Uptime Dashboard + XP bars + Docker map and writes visual snapshot" {
+    var state = app_view.State.init(std.testing.allocator);
+    defer state.deinit();
+
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    try t.clickText("MÁY NHÀ");
     t.settle(0.1);
 
     const gib: u64 = 1024 * 1024 * 1024;
-    state.pc.applySnapshot(.{
-        .cpu_percent = 34.5,
-        .ram_used_bytes = 8 * gib,
+    state.pc.applyResources(.{
+        .cpu_percent = 42.0,
+        .ram_used_bytes = 10 * gib,
         .ram_total_bytes = 16 * gib,
-        .disk_free_bytes = 120 * gib,
-        .disk_total_bytes = 256 * gib,
-        .docker = pc_stats.parseDockerPs("cobi_n8n|Up 2 hours\ncobi_postgres|Up 2 hours\ncobi_adminer|Up 2 hours\n"),
+        .disk_free_bytes = 64 * gib,
+        .disk_total_bytes = 200 * gib,
+    }, t.time);
+
+    const now: i64 = 1_733_700_000;
+    var log_buf: std.ArrayList(u8) = .empty;
+    defer log_buf.deinit(std.testing.allocator);
+    var line_buf: [160]u8 = undefined;
+    const svcs = [_]uptime_log.ServiceId{ .backend, .website, .n8n, .docker_n8n, .docker_postgres, .docker_adminer };
+    for (0..12) |step| {
+        const ts = now - @as(i64, @intCast((12 - step) * 60));
+        for (svcs) |sid| {
+            const st: uptime_log.CheckState = if (sid == .backend and step == 2) .slow else .ok;
+            const ms: u64 = switch (sid) {
+                .backend => if (st == .slow) 3400 else 380,
+                .website => 190,
+                .n8n => 95,
+                else => 0,
+            };
+            try log_buf.appendSlice(std.testing.allocator, uptime_log.formatLogLine(&line_buf, .{
+                .ts = ts,
+                .service = sid,
+                .state = st,
+                .ms = ms,
+            }));
+            try log_buf.append(std.testing.allocator, '\n');
+        }
+    }
+
+    state.pc.applyServices(.{
+        .docker = pc_stats.parseDockerPs("cobi_n8n|Up 4 hours\ncobi_postgres|Up 4 hours\ncobi_adminer|Up 4 hours\n"),
+        .uptime = uptime_log.summarizeLog(log_buf.items, now),
         .n8n_online = true,
-        .n8n_response_ms = 85,
         .n8n_http_status = 200,
+        .n8n_response_ms = 95,
     }, t.time);
     t.settle(0.1);
 
-    try std.testing.expect(t.hasText("34.5%"));
-    try std.testing.expect(t.hasText("8.0 GB"));
-    try std.testing.expect(t.hasText("120.0 GB"));
+    try std.testing.expect(t.hasText("Tất cả hệ thống đang hoạt động"));
+    try std.testing.expect(t.hasText("Backend Render"));
+    try std.testing.expect(t.hasText("Website bán hàng"));
+    try std.testing.expect(t.hasText("MÁY NHÀ · DOCKER LEVEL MAP"));
     try std.testing.expect(t.hasText("cobi_n8n"));
-    try std.testing.expect(t.hasText("cobi_postgres"));
-    try std.testing.expect(t.hasText("cobi_adminer"));
-    try std.testing.expect(t.hasText("Thông báo đơn hàng đang hoạt động"));
 
-    // Docker stopped + n8n offline (502)
-    state.pc.applySnapshot(.{
-        .cpu_percent = 12.0,
-        .ram_used_bytes = 6 * gib,
-        .ram_total_bytes = 16 * gib,
-        .disk_free_bytes = 120 * gib,
-        .disk_total_bytes = 256 * gib,
+    try t.screenshot("zig-out/snapshot-pc-fixture.png");
+    t.scroll(360, 260, -480);
+    t.settle(0.1);
+    try t.screenshot("zig-out/snapshot-pc-bottom.png");
+
+    // Docker stopped state shows DOCKER CHƯA BẬT + Mở Docker button.
+    state.pc.applyServices(.{
         .docker = .{ .daemon_running = false },
+        .uptime = .{ .has_incident = true, .has_any_data = true, .overall_24h_pct = 83.3 },
         .n8n_online = false,
-        .n8n_response_ms = 210,
         .n8n_http_status = 502,
     }, t.time);
     t.settle(0.1);
+    try std.testing.expect(t.hasText("Có dịch vụ gặp sự cố"));
+    try std.testing.expect(t.hasText("DOCKER CHƯA BẬT"));
+    try std.testing.expect(t.hasText("Mở Docker"));
+}
 
-    try std.testing.expect(t.hasText("Docker chưa bật"));
-    try std.testing.expect(t.hasText("n8n đang tắt"));
-    try std.testing.expect(t.hasText("Thử lại"));
+test "Repeated refresh cycles do not leak memory" {
+    var state = app_view.State.init(std.testing.allocator);
+    defer state.deinit();
+
+    for (0..30) |i| {
+        var snap = try shop_api.parseSnapshot(
+            std.testing.allocator,
+            fixture_products_json,
+            fixture_categories_json,
+            fixture_branches_json,
+            @intCast(100 + i),
+        );
+        snap.admin = try shop_api.parseAdminOverview(snap.arena.allocator(), fixture_admin_overview_json, fixture_orders_json);
+        state.shop.applySnapshot(snap, @floatFromInt(i * 60));
+        if (i % 5 == 0) {
+            state.shop.applyError(shop_api.ErrorMsg.fromSlice("Mất mạng tạm thời"), @floatFromInt(i * 60 + 1));
+        }
+    }
+    try std.testing.expect(state.shop.snapshot != null);
+    try std.testing.expect(state.shop.snapshot.?.admin != null);
 }

@@ -1,13 +1,23 @@
-//! Local Windows machine metrics (CPU, RAM, C: disk), Docker container status,
-//! and n8n Funnel health check. Pure data module — no UI dependencies.
+//! Local Windows machine metrics (CPU, RAM, C: disk) + 60s Service Uptime monitor
+//! (Backend Render, Website FE, n8n Funnel, Docker containers) backed by uptime-log.jsonl.
+//! Pure data module — no UI dependencies.
 const std = @import("std");
 const builtin = @import("builtin");
 const http = @import("nanoui").http;
+const uptime_log = @import("uptime_log.zig");
 
+pub const backend_url = "https://cobi-bread-be.onrender.com/products";
+pub const website_url = "https://cobibreadfe.vercel.app";
 pub const n8n_url = "https://yunpc.tail0842c0.ts.net";
+
+pub const backend_cold_timeout_s: f64 = 90.0;
+pub const backend_normal_timeout_s: f64 = 15.0;
+pub const website_timeout_s: f64 = 15.0;
 pub const n8n_timeout_s: f64 = 10.0;
 pub const docker_timeout_ms: u32 = 5000;
-pub const refresh_interval_s: f64 = 5.0;
+
+pub const resource_refresh_s: f64 = 5.0;
+pub const service_refresh_s: f64 = 60.0;
 
 pub const expected_containers = [_][]const u8{
     "cobi_n8n",
@@ -49,19 +59,15 @@ pub const DockerStatus = struct {
     },
 };
 
-pub const PcSnapshot = struct {
+pub const ResourceSnapshot = struct {
     cpu_percent: f32 = 0,
     ram_used_bytes: u64 = 0,
     ram_total_bytes: u64 = 0,
     disk_free_bytes: u64 = 0,
     disk_total_bytes: u64 = 0,
-    docker: DockerStatus = .{},
-    n8n_online: bool = false,
-    n8n_response_ms: u64 = 0,
-    n8n_http_status: u16 = 0,
     cpu_sample: CpuSample = .{},
 
-    pub fn ramPercent(s: *const PcSnapshot) f32 {
+    pub fn ramPercent(s: *const ResourceSnapshot) f32 {
         if (s.ram_total_bytes == 0) return 0;
         return @floatCast(std.math.clamp(
             @as(f64, @floatFromInt(s.ram_used_bytes)) * 100.0 / @as(f64, @floatFromInt(s.ram_total_bytes)),
@@ -70,7 +76,7 @@ pub const PcSnapshot = struct {
         ));
     }
 
-    pub fn diskUsedPercent(s: *const PcSnapshot) f32 {
+    pub fn diskUsedPercent(s: *const ResourceSnapshot) f32 {
         if (s.disk_total_bytes == 0) return 0;
         const used = s.disk_total_bytes -| s.disk_free_bytes;
         return @floatCast(std.math.clamp(
@@ -81,8 +87,15 @@ pub const PcSnapshot = struct {
     }
 };
 
+pub const ServiceSnapshot = struct {
+    docker: DockerStatus = .{},
+    uptime: uptime_log.UptimeSummary = .{},
+    n8n_online: bool = false,
+    n8n_http_status: u16 = 0,
+    n8n_response_ms: u64 = 0,
+};
+
 /// Computes CPU usage percentage (0..100) from two consecutive Windows GetSystemTimes samples.
-/// Note: in Windows API, `kernel` includes `idle`.
 pub fn computeCpuPercent(prev: CpuSample, curr: CpuSample) f32 {
     if (!prev.valid or !curr.valid) return 0;
     const idle_delta = curr.idle -| prev.idle;
@@ -123,8 +136,16 @@ pub fn formatGb(buf: []u8, bytes: u64) []const u8 {
     return std.fmt.bufPrint(buf, "{d:.1} GB", .{gb}) catch "0.0 GB";
 }
 
-/// Background non-blocking fetcher with race-free atomic handoff.
-pub const Fetcher = struct {
+/// Launches Docker Desktop on Windows (no-op in tests or non-Windows).
+pub fn launchDockerDesktop() void {
+    if (comptime builtin.is_test or builtin.os.tag != .windows) return;
+    const verb = std.unicode.utf8ToUtf16LeStringLiteral("open");
+    const exe_path = std.unicode.utf8ToUtf16LeStringLiteral("C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe");
+    _ = ShellExecuteW(null, verb, exe_path, null, null, 1);
+}
+
+/// Non-blocking 5s background fetcher for fast local CPU/RAM/Disk metrics.
+pub const ResourceFetcher = struct {
     gpa: std.mem.Allocator,
     job: ?*Job = null,
 
@@ -136,24 +157,21 @@ pub const Fetcher = struct {
         gpa: std.mem.Allocator,
         prev_cpu: CpuSample,
         state: std.atomic.Value(u8) = .init(state_running),
-        result: PcSnapshot = .{},
+        result: ResourceSnapshot = .{},
     };
 
-    pub fn init(gpa: std.mem.Allocator) Fetcher {
+    pub fn init(gpa: std.mem.Allocator) ResourceFetcher {
         return .{ .gpa = gpa };
     }
 
-    pub fn isBusy(f: *const Fetcher) bool {
+    pub fn isBusy(f: *const ResourceFetcher) bool {
         return f.job != null;
     }
 
-    pub fn start(f: *Fetcher, prev_cpu: CpuSample) bool {
+    pub fn start(f: *ResourceFetcher, prev_cpu: CpuSample) bool {
         if (f.job != null) return false;
         const job = f.gpa.create(Job) catch return false;
-        job.* = .{
-            .gpa = f.gpa,
-            .prev_cpu = prev_cpu,
-        };
+        job.* = .{ .gpa = f.gpa, .prev_cpu = prev_cpu };
         const thread = std.Thread.spawn(.{}, workerMain, .{job}) catch {
             f.gpa.destroy(job);
             return false;
@@ -163,7 +181,7 @@ pub const Fetcher = struct {
         return true;
     }
 
-    pub fn poll(f: *Fetcher) ?PcSnapshot {
+    pub fn poll(f: *ResourceFetcher) ?ResourceSnapshot {
         const job = f.job orelse return null;
         if (job.state.load(.acquire) != state_ready) return null;
         const snap = job.result;
@@ -172,7 +190,7 @@ pub const Fetcher = struct {
         return snap;
     }
 
-    pub fn deinit(f: *Fetcher) void {
+    pub fn deinit(f: *ResourceFetcher) void {
         const job = f.job orelse return;
         f.job = null;
         if (job.state.swap(state_orphaned, .acq_rel) == state_ready) {
@@ -181,17 +199,77 @@ pub const Fetcher = struct {
     }
 
     fn workerMain(job: *Job) void {
-        job.result = collectSync(job.gpa, job.prev_cpu);
+        job.result = collectResourcesSync(job.prev_cpu);
         if (job.state.cmpxchgStrong(state_running, state_ready, .acq_rel, .acquire)) |_| {
             job.gpa.destroy(job);
         }
     }
 };
 
-fn collectSync(gpa: std.mem.Allocator, prev_cpu: CpuSample) PcSnapshot {
-    var snap: PcSnapshot = .{};
+/// Non-blocking 60s background fetcher for all 6 monitored services + persistent uptime log.
+pub const ServiceFetcher = struct {
+    gpa: std.mem.Allocator,
+    job: ?*Job = null,
 
-    // 1. CPU sample (if no previous sample yet, sample twice with a short sleep)
+    const state_running: u8 = 0;
+    const state_ready: u8 = 1;
+    const state_orphaned: u8 = 2;
+
+    const Job = struct {
+        gpa: std.mem.Allocator,
+        backend_cold_start: bool,
+        state: std.atomic.Value(u8) = .init(state_running),
+        result: ServiceSnapshot = .{},
+    };
+
+    pub fn init(gpa: std.mem.Allocator) ServiceFetcher {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn isBusy(f: *const ServiceFetcher) bool {
+        return f.job != null;
+    }
+
+    pub fn start(f: *ServiceFetcher, backend_cold_start: bool) bool {
+        if (f.job != null) return false;
+        const job = f.gpa.create(Job) catch return false;
+        job.* = .{ .gpa = f.gpa, .backend_cold_start = backend_cold_start };
+        const thread = std.Thread.spawn(.{}, workerMain, .{job}) catch {
+            f.gpa.destroy(job);
+            return false;
+        };
+        thread.detach();
+        f.job = job;
+        return true;
+    }
+
+    pub fn poll(f: *ServiceFetcher) ?ServiceSnapshot {
+        const job = f.job orelse return null;
+        if (job.state.load(.acquire) != state_ready) return null;
+        const snap = job.result;
+        f.gpa.destroy(job);
+        f.job = null;
+        return snap;
+    }
+
+    pub fn deinit(f: *ServiceFetcher) void {
+        const job = f.job orelse return;
+        f.job = null;
+        if (job.state.swap(state_orphaned, .acq_rel) == state_ready) {
+            f.gpa.destroy(job);
+        }
+    }
+
+    fn workerMain(job: *Job) void {
+        job.result = collectServicesSync(job.gpa, job.backend_cold_start);
+        if (job.state.cmpxchgStrong(state_running, state_ready, .acq_rel, .acquire)) |_| {
+            job.gpa.destroy(job);
+        }
+    }
+};
+
+fn collectResourcesSync(prev_cpu: CpuSample) ResourceSnapshot {
+    var snap: ResourceSnapshot = .{};
     var first = prev_cpu;
     if (!first.valid) {
         first = readCpuSample();
@@ -201,28 +279,71 @@ fn collectSync(gpa: std.mem.Allocator, prev_cpu: CpuSample) PcSnapshot {
     snap.cpu_sample = curr;
     snap.cpu_percent = computeCpuPercent(first, curr);
 
-    // 2. RAM
     const mem = readMemory();
     snap.ram_used_bytes = mem.used;
     snap.ram_total_bytes = mem.total;
 
-    // 3. Disk C:
     const disk = readDiskC();
     snap.disk_free_bytes = disk.free;
     snap.disk_total_bytes = disk.total;
+    return snap;
+}
 
-    // 4. Docker containers (5s timeout, hidden window)
+fn collectServicesSync(gpa: std.mem.Allocator, backend_cold_start: bool) ServiceSnapshot {
+    var snap: ServiceSnapshot = .{};
+    const ts = uptime_log.unixTimestampNow();
+
+    // 1. Backend Render
+    const be_timeout = if (backend_cold_start) backend_cold_timeout_s else backend_normal_timeout_s;
+    const be_probe = probeHttp(gpa, backend_url, be_timeout);
+
+    // 2. Website FE
+    const fe_probe = probeHttp(gpa, website_url, website_timeout_s);
+
+    // 3. n8n Funnel
+    const n8n_probe = probeHttp(gpa, n8n_url, n8n_timeout_s);
+    snap.n8n_http_status = n8n_probe.status;
+    snap.n8n_response_ms = n8n_probe.ms;
+    snap.n8n_online = (n8n_probe.status == 200);
+
+    // 4. Docker containers
     snap.docker = queryDocker(gpa);
 
-    // 5. n8n health check (10s timeout)
-    const t0 = monotonicSeconds();
-    var res = http.send(gpa, .{ .url = n8n_url, .timeout = n8n_timeout_s });
-    defer res.deinit();
-    snap.n8n_http_status = res.status();
-    snap.n8n_response_ms = @intFromFloat(@max(1.0, (monotonicSeconds() - t0) * 1000.0));
-    snap.n8n_online = (res.status() == 200);
+    const docker_states = [3]uptime_log.CheckState{
+        dockerCheckState(snap.docker, 0),
+        dockerCheckState(snap.docker, 1),
+        dockerCheckState(snap.docker, 2),
+    };
 
+    const entries = [_]uptime_log.LogEntry{
+        .{ .ts = ts, .service = .backend, .state = be_probe.state, .ms = be_probe.ms },
+        .{ .ts = ts, .service = .website, .state = fe_probe.state, .ms = fe_probe.ms },
+        .{ .ts = ts, .service = .n8n, .state = n8n_probe.state, .ms = n8n_probe.ms },
+        .{ .ts = ts, .service = .docker_n8n, .state = docker_states[0], .ms = 0 },
+        .{ .ts = ts, .service = .docker_postgres, .state = docker_states[1], .ms = 0 },
+        .{ .ts = ts, .service = .docker_adminer, .state = docker_states[2], .ms = 0 },
+    };
+
+    snap.uptime = uptime_log.appendAndSummarize(gpa, &entries);
     return snap;
+}
+
+fn dockerCheckState(d: DockerStatus, idx: usize) uptime_log.CheckState {
+    if (!d.daemon_running) return .off;
+    return if (d.containers[idx].running) .ok else .down;
+}
+
+fn probeHttp(gpa: std.mem.Allocator, url: []const u8, timeout_s: f64) struct { status: u16, ms: u64, state: uptime_log.CheckState } {
+    const t0 = monotonicSeconds();
+    var res = http.send(gpa, .{ .url = url, .timeout = timeout_s });
+    defer res.deinit();
+    const ms: u64 = @intFromFloat(@max(1.0, (monotonicSeconds() - t0) * 1000.0));
+    const st = res.status();
+    return .{
+        .status = st,
+        .ms = ms,
+        .state = uptime_log.classifyHttp(st, ms),
+    };
 }
 
 // --- Windows API bindings & helpers ---
@@ -230,7 +351,6 @@ fn collectSync(gpa: std.mem.Allocator, prev_cpu: CpuSample) PcSnapshot {
 const FILETIME = extern struct {
     dwLowDateTime: u32 = 0,
     dwHighDateTime: u32 = 0,
-
     fn toU64(ft: FILETIME) u64 {
         return (@as(u64, ft.dwHighDateTime) << 32) | @as(u64, ft.dwLowDateTime);
     }
@@ -284,12 +404,7 @@ const PROCESS_INFORMATION = extern struct {
 
 extern "kernel32" fn GetSystemTimes(idle: *FILETIME, kernel: *FILETIME, user: *FILETIME) callconv(.winapi) i32;
 extern "kernel32" fn GlobalMemoryStatusEx(buf: *MEMORYSTATUSEX) callconv(.winapi) i32;
-extern "kernel32" fn GetDiskFreeSpaceExW(
-    dir: [*:0]const u16,
-    free_avail: *u64,
-    total_bytes: *u64,
-    total_free: *u64,
-) callconv(.winapi) i32;
+extern "kernel32" fn GetDiskFreeSpaceExW(dir: [*:0]const u16, free_avail: *u64, total_bytes: *u64, total_free: *u64) callconv(.winapi) i32;
 extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
 extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) i32;
 extern "kernel32" fn QueryPerformanceFrequency(freq: *i64) callconv(.winapi) i32;
@@ -310,8 +425,16 @@ extern "kernel32" fn CreateProcessW(
 extern "kernel32" fn WaitForSingleObject(h: ?*anyopaque, ms: u32) callconv(.winapi) u32;
 extern "kernel32" fn TerminateProcess(h: ?*anyopaque, code: u32) callconv(.winapi) i32;
 extern "kernel32" fn GetExitCodeProcess(h: ?*anyopaque, code: *u32) callconv(.winapi) i32;
-extern "kernel32" fn ReadFile(h: ?*anyopaque, buf: [*]u8, to_read: u32, read: *u32, overlapped: ?*anyopaque) callconv(.winapi) i32;
+extern "kernel32" fn ReadFile(h: ?*anyopaque, buf: [*]u8, to_read: u32, read: *u32, ov: ?*anyopaque) callconv(.winapi) i32;
 extern "kernel32" fn CloseHandle(h: ?*anyopaque) callconv(.winapi) i32;
+extern "shell32" fn ShellExecuteW(
+    hwnd: ?*anyopaque,
+    op: ?[*:0]const u16,
+    file: [*:0]const u16,
+    params: ?[*:0]const u16,
+    dir: ?[*:0]const u16,
+    show: i32,
+) callconv(.winapi) isize;
 
 fn readCpuSample() CpuSample {
     if (builtin.os.tag != .windows) return .{};
@@ -319,22 +442,14 @@ fn readCpuSample() CpuSample {
     var kernel: FILETIME = .{};
     var user: FILETIME = .{};
     if (GetSystemTimes(&idle, &kernel, &user) == 0) return .{};
-    return .{
-        .idle = idle.toU64(),
-        .kernel = kernel.toU64(),
-        .user = user.toU64(),
-        .valid = true,
-    };
+    return .{ .idle = idle.toU64(), .kernel = kernel.toU64(), .user = user.toU64(), .valid = true };
 }
 
 fn readMemory() struct { used: u64, total: u64 } {
     if (builtin.os.tag != .windows) return .{ .used = 0, .total = 0 };
     var ms: MEMORYSTATUSEX = .{};
     if (GlobalMemoryStatusEx(&ms) == 0) return .{ .used = 0, .total = 0 };
-    return .{
-        .used = ms.ullTotalPhys -| ms.ullAvailPhys,
-        .total = ms.ullTotalPhys,
-    };
+    return .{ .used = ms.ullTotalPhys -| ms.ullAvailPhys, .total = ms.ullTotalPhys };
 }
 
 fn readDiskC() struct { free: u64, total: u64 } {
@@ -343,15 +458,12 @@ fn readDiskC() struct { free: u64, total: u64 } {
     var free_avail: u64 = 0;
     var total_bytes: u64 = 0;
     var total_free: u64 = 0;
-    if (GetDiskFreeSpaceExW(path, &free_avail, &total_bytes, &total_free) == 0) {
-        return .{ .free = 0, .total = 0 };
-    }
+    if (GetDiskFreeSpaceExW(path, &free_avail, &total_bytes, &total_free) == 0) return .{ .free = 0, .total = 0 };
     return .{ .free = free_avail, .total = total_bytes };
 }
 
 fn queryDocker(gpa: std.mem.Allocator) DockerStatus {
     if (builtin.os.tag != .windows) return .{ .daemon_running = false };
-
     const HANDLE_FLAG_INHERIT: u32 = 0x00000001;
     const STARTF_USESTDHANDLES: u32 = 0x00000100;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -362,52 +474,28 @@ fn queryDocker(gpa: std.mem.Allocator) DockerStatus {
     var write_pipe: ?*anyopaque = null;
     if (CreatePipe(&read_pipe, &write_pipe, &sa, 0) == 0) return .{ .daemon_running = false };
     defer _ = CloseHandle(read_pipe);
-
     _ = SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
 
-    var si: STARTUPINFOW = .{
-        .dwFlags = STARTF_USESTDHANDLES,
-        .hStdOutput = write_pipe,
-        .hStdError = write_pipe,
-    };
+    var si: STARTUPINFOW = .{ .dwFlags = STARTF_USESTDHANDLES, .hStdOutput = write_pipe, .hStdError = write_pipe };
     var pi: PROCESS_INFORMATION = .{};
-
-    // CreateProcessW requires a mutable UTF-16 command line buffer.
     const cmd_lit = std.unicode.utf8ToUtf16LeStringLiteral("docker ps --format \"{{.Names}}|{{.Status}}\"");
     var cmd_buf: [128]u16 = @splat(0);
     @memcpy(cmd_buf[0..cmd_lit.len], cmd_lit);
 
-    const ok = CreateProcessW(
-        null,
-        @ptrCast(&cmd_buf),
-        null,
-        null,
-        1,
-        CREATE_NO_WINDOW,
-        null,
-        null,
-        &si,
-        &pi,
-    );
-    // Close our copy of write end immediately so ReadFile reaches EOF when child exits.
+    const ok = CreateProcessW(null, @ptrCast(&cmd_buf), null, null, 1, CREATE_NO_WINDOW, null, null, &si, &pi);
     _ = CloseHandle(write_pipe);
-
     if (ok == 0) return .{ .daemon_running = false };
     defer {
         _ = CloseHandle(pi.hProcess);
         _ = CloseHandle(pi.hThread);
     }
 
-    const wait_res = WaitForSingleObject(pi.hProcess, docker_timeout_ms);
-    if (wait_res != WAIT_OBJECT_0) {
+    if (WaitForSingleObject(pi.hProcess, docker_timeout_ms) != WAIT_OBJECT_0) {
         _ = TerminateProcess(pi.hProcess, 1);
         return .{ .daemon_running = false };
     }
-
     var exit_code: u32 = 1;
-    if (GetExitCodeProcess(pi.hProcess, &exit_code) == 0 or exit_code != 0) {
-        return .{ .daemon_running = false };
-    }
+    if (GetExitCodeProcess(pi.hProcess, &exit_code) == 0 or exit_code != 0) return .{ .daemon_running = false };
 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
@@ -417,7 +505,6 @@ fn queryDocker(gpa: std.mem.Allocator) DockerStatus {
         out.appendSlice(gpa, chunk[0..bytes_read]) catch break;
         if (out.items.len >= 32 * 1024) break;
     }
-
     return parseDockerPs(out.items);
 }
 
