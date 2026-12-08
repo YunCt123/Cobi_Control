@@ -10,6 +10,7 @@ pub const Pomodoro = @import("tabs/pomodoro.zig").Pomodoro;
 pub const Shop = @import("tabs/shop.zig").Shop;
 pub const Pc = @import("tabs/pc.zig").Pc;
 pub const shop_api = @import("data/shop_api.zig");
+pub const pc_stats = @import("data/pc_stats.zig");
 
 pub const tab_labels = [_][]const u8{ "Pomodoro", "Shop", "Máy nhà" };
 
@@ -21,17 +22,20 @@ pub const State = struct {
     shop: Shop = .{},
     shop_fetcher: shop_api.Fetcher = shop_api.Fetcher.init(std.heap.page_allocator),
     pc: Pc = .{},
+    pc_fetcher: pc_stats.Fetcher = pc_stats.Fetcher.init(std.heap.page_allocator),
 
     pub fn init(gpa: std.mem.Allocator) State {
         return .{
             .gpa = gpa,
             .live_network = !builtin.is_test,
             .shop_fetcher = shop_api.Fetcher.init(gpa),
+            .pc_fetcher = pc_stats.Fetcher.init(gpa),
         };
     }
 
     pub fn deinit(s: *State) void {
         s.shop_fetcher.deinit();
+        s.pc_fetcher.deinit();
         s.shop.deinit();
     }
 
@@ -39,8 +43,9 @@ pub const State = struct {
         // Keep Pomodoro ticking on real wall-clock time even while viewing other tabs.
         s.pomodoro.update(c);
 
-        // Coordinate Shop background data refresh (non-blocking).
+        // Coordinate Shop and Máy nhà background data refreshes (non-blocking).
         s.updateShop(c);
+        s.updatePc(c);
 
         const th = c.theme;
         const root = ui.div(c).column().sizeFull();
@@ -109,6 +114,33 @@ pub const State = struct {
         } else if (s.active_tab == 1 and s.shop.has_started_initial_fetch) {
             const elapsed = c.time - s.shop.last_fetch_time;
             const next_in: f32 = @floatCast(@max(1.0, shop_api.refresh_interval_s - elapsed));
+            c.frameIn(next_in);
+        }
+    }
+
+    fn updatePc(s: *State, c: *ui.Context) void {
+        if (s.pc_fetcher.poll()) |snap| {
+            s.pc.applySnapshot(snap, c.time);
+        }
+
+        if (!s.live_network) return;
+
+        const manual = s.pc.consumeRefreshRequest();
+        const due_for_initial = s.active_tab == 2 and !s.pc.has_started_initial_fetch;
+        const due_for_auto = s.active_tab == 2 and s.pc.has_started_initial_fetch and
+            !s.pc_fetcher.isBusy() and (c.time - s.pc.last_fetch_time >= pc_stats.refresh_interval_s);
+
+        if ((manual or due_for_initial or due_for_auto) and !s.pc_fetcher.isBusy()) {
+            if (s.pc_fetcher.start(s.pc.snapshot.cpu_sample)) {
+                s.pc.markLoading();
+            }
+        }
+
+        if (s.pc_fetcher.isBusy()) {
+            c.frameIn(0.4);
+        } else if (s.active_tab == 2 and s.pc.has_started_initial_fetch) {
+            const elapsed = c.time - s.pc.last_fetch_time;
+            const next_in: f32 = @floatCast(@max(0.5, pc_stats.refresh_interval_s - elapsed));
             c.frameIn(next_in);
         }
     }

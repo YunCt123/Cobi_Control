@@ -5,6 +5,7 @@ const ui = nanoui.ui;
 const app_view = @import("app.zig");
 const pomodoro = @import("tabs/pomodoro.zig");
 const shop_api = @import("data/shop_api.zig");
+const pc_stats = @import("data/pc_stats.zig");
 
 test "Pomodoro default state shows 25:00 and 0 sessions" {
     var state: app_view.State = .{};
@@ -291,4 +292,98 @@ test "Shop tab renders fixture data, cold start waking state, and error fallback
     try std.testing.expect(t.hasText("Không tới được"));
     try std.testing.expect(t.hasText("Thử lại"));
     try std.testing.expect(t.hasText("Bánh Tart Trứng Ngàn Lớp Caramel 65g"));
+}
+
+test "computeCpuPercent calculates CPU usage from two Windows GetSystemTimes samples" {
+    // Windows GetSystemTimes: kernel includes idle.
+    // Delta: idle=750, kernel=850, user=150 -> total=1000, busy=250 -> 25.0%
+    const prev: pc_stats.CpuSample = .{ .idle = 1000, .kernel = 2000, .user = 500, .valid = true };
+    const curr: pc_stats.CpuSample = .{ .idle = 1750, .kernel = 2850, .user = 650, .valid = true };
+    try std.testing.expectApproxEqAbs(@as(f32, 25.0), pc_stats.computeCpuPercent(prev, curr), 0.01);
+
+    // 100% busy (idle unchanged)
+    const full_busy: pc_stats.CpuSample = .{ .idle = 1000, .kernel = 2500, .user = 1000, .valid = true };
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), pc_stats.computeCpuPercent(prev, full_busy), 0.01);
+
+    // 0% busy (all delta is idle)
+    const all_idle: pc_stats.CpuSample = .{ .idle = 2000, .kernel = 3000, .user = 500, .valid = true };
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), pc_stats.computeCpuPercent(prev, all_idle), 0.01);
+
+    // Invalid previous sample returns 0
+    try std.testing.expectEqual(@as(f32, 0.0), pc_stats.computeCpuPercent(.{}, curr));
+}
+
+test "parseDockerPs parses fixture output for expected Cobi containers" {
+    const fixture =
+        \\cobi_n8n|Up 3 hours
+        \\cobi_postgres|Up 3 hours (healthy)
+        \\other_container|Up 1 day
+        \\
+    ;
+    const status = pc_stats.parseDockerPs(fixture);
+    try std.testing.expect(status.daemon_running);
+
+    try std.testing.expectEqualStrings("cobi_n8n", status.containers[0].name);
+    try std.testing.expect(status.containers[0].running);
+    try std.testing.expectEqualStrings("Up 3 hours", status.containers[0].statusText());
+
+    try std.testing.expectEqualStrings("cobi_postgres", status.containers[1].name);
+    try std.testing.expect(status.containers[1].running);
+
+    // cobi_adminer not listed -> running == false
+    try std.testing.expectEqualStrings("cobi_adminer", status.containers[2].name);
+    try std.testing.expect(!status.containers[2].running);
+}
+
+test "Pc tab renders system metrics, Docker containers, and n8n online/offline states" {
+    var state = app_view.State.init(std.testing.allocator);
+    defer state.deinit();
+
+    var t: ui.Tester = undefined;
+    try t.init(std.testing.allocator, .init(&state, app_view.State.view), .{ .width = 720, .height = 480 });
+    defer t.deinit();
+    t.settle(0.1);
+
+    try t.clickText("Máy nhà");
+    t.settle(0.1);
+
+    const gib: u64 = 1024 * 1024 * 1024;
+    state.pc.applySnapshot(.{
+        .cpu_percent = 34.5,
+        .ram_used_bytes = 8 * gib,
+        .ram_total_bytes = 16 * gib,
+        .disk_free_bytes = 120 * gib,
+        .disk_total_bytes = 256 * gib,
+        .docker = pc_stats.parseDockerPs("cobi_n8n|Up 2 hours\ncobi_postgres|Up 2 hours\ncobi_adminer|Up 2 hours\n"),
+        .n8n_online = true,
+        .n8n_response_ms = 85,
+        .n8n_http_status = 200,
+    }, t.time);
+    t.settle(0.1);
+
+    try std.testing.expect(t.hasText("34.5%"));
+    try std.testing.expect(t.hasText("8.0 GB"));
+    try std.testing.expect(t.hasText("120.0 GB"));
+    try std.testing.expect(t.hasText("cobi_n8n"));
+    try std.testing.expect(t.hasText("cobi_postgres"));
+    try std.testing.expect(t.hasText("cobi_adminer"));
+    try std.testing.expect(t.hasText("Thông báo đơn hàng đang hoạt động"));
+
+    // Docker stopped + n8n offline (502)
+    state.pc.applySnapshot(.{
+        .cpu_percent = 12.0,
+        .ram_used_bytes = 6 * gib,
+        .ram_total_bytes = 16 * gib,
+        .disk_free_bytes = 120 * gib,
+        .disk_total_bytes = 256 * gib,
+        .docker = .{ .daemon_running = false },
+        .n8n_online = false,
+        .n8n_response_ms = 210,
+        .n8n_http_status = 502,
+    }, t.time);
+    t.settle(0.1);
+
+    try std.testing.expect(t.hasText("Docker chưa bật"));
+    try std.testing.expect(t.hasText("n8n đang tắt"));
+    try std.testing.expect(t.hasText("Thử lại"));
 }
