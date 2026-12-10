@@ -6,3 +6,5 @@ nanoui/*
 !nanoui/.agents/
 !nanoui/.agents/**
 !nanoui/AGENTS.md
+
+*.log
